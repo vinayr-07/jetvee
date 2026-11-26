@@ -1,0 +1,151 @@
+use crate::engine::NativeDownloadEngine;
+use crate::errors::DownloadEngineError;
+use crate::telemetry::{
+    ChunkSnapshot, DownloadSnapshot, EngineSnapshot, ProbeResult, SavedChunkState,
+};
+use std::fs::File;
+use std::sync::Arc;
+
+#[derive(uniffi::Object)]
+pub struct NativeEngineBridge {
+    runtime: Arc<tokio::runtime::Runtime>,
+    engine: Arc<NativeDownloadEngine>,
+}
+
+#[uniffi::export]
+impl NativeEngineBridge {
+    #[uniffi::constructor]
+    pub fn new(concurrency_tier: u32, max_memory_mb: u32) -> Self {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("Failed to initialize Tokio runtime"),
+        );
+        let _guard = runtime.enter();
+        let engine = NativeDownloadEngine::new(concurrency_tier, max_memory_mb as usize);
+        Self { runtime, engine }
+    }
+
+    pub fn probe_url(&self, url: String, headers: Vec<HeaderEntry>) -> ProbeResult {
+        let header_tuples: Vec<(String, String)> =
+            headers.into_iter().map(|h| (h.key, h.value)).collect();
+        let _guard = self.runtime.enter();
+        self.runtime
+            .block_on(async { self.engine.probe_url(&url, header_tuples).await })
+    }
+
+    pub fn add_download_with_fd(
+        &self,
+        download_id: String,
+        url: String,
+        raw_fd: i32,
+        total_size: u64,
+        headers: Vec<HeaderEntry>,
+    ) -> Result<(), DownloadEngineError> {
+        let file = file_from_raw(raw_fd)?;
+        let header_tuples = headers.into_iter().map(|h| (h.key, h.value)).collect();
+
+        let _guard = self.runtime.enter();
+        self.runtime.block_on(async {
+            self.engine
+                .add_download(download_id, url, file, total_size, header_tuples)
+                .await
+        })
+    }
+
+    pub fn add_download_resumable(
+        &self,
+        download_id: String,
+        url: String,
+        raw_fd: i32,
+        total_size: u64,
+        headers: Vec<HeaderEntry>,
+        saved_chunks: Vec<SavedChunkState>,
+        etag: Option<String>,
+    ) -> Result<(), DownloadEngineError> {
+        let file = file_from_raw(raw_fd)?;
+        let header_tuples = headers.into_iter().map(|h| (h.key, h.value)).collect();
+
+        let _guard = self.runtime.enter();
+        self.runtime.block_on(async {
+            self.engine
+                .add_download_with_chunks(
+                    download_id,
+                    url,
+                    file,
+                    total_size,
+                    header_tuples,
+                    saved_chunks,
+                    etag,
+                )
+                .await
+        })
+    }
+
+    pub fn start_download(&self, download_id: String) -> Result<(), DownloadEngineError> {
+        let _guard = self.runtime.enter();
+        self.engine.start_download(&download_id)
+    }
+
+    pub fn pause_download(&self, download_id: String) -> Result<(), DownloadEngineError> {
+        let _guard = self.runtime.enter();
+        self.runtime
+            .block_on(self.engine.pause_download(&download_id))
+    }
+
+    pub fn remove_download(&self, download_id: String) {
+        let _guard = self.runtime.enter();
+        self.engine.remove_download(&download_id)
+    }
+
+    pub fn set_concurrency_tier(&self, tier: u32) {
+        self.engine.set_concurrency(tier);
+    }
+
+    pub fn invalidate_dns_cache(&self) {
+        self.engine.invalidate_dns();
+    }
+
+    pub fn get_engine_snapshot(&self) -> EngineSnapshot {
+        self.engine.get_engine_snapshot()
+    }
+
+    pub fn get_download_snapshot(&self, download_id: String) -> Option<DownloadSnapshot> {
+        self.engine.get_download_snapshot(&download_id)
+    }
+
+    pub fn get_chunks_snapshot(&self, download_id: String) -> Vec<ChunkSnapshot> {
+        self.engine.get_chunks_snapshot(&download_id)
+    }
+
+    pub fn get_engine_version(&self) -> String {
+        "Jetvee Native Engine v2.0 (Keep-Alive • TLS 0-RTT • AIMD • pwritev)".to_string()
+    }
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct HeaderEntry {
+    pub key: String,
+    pub value: String,
+}
+
+fn file_from_raw(raw_fd: i32) -> Result<File, DownloadEngineError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::FromRawFd;
+        if raw_fd < 0 {
+            return Err(DownloadEngineError::InvalidFileDescriptor);
+        }
+        Ok(unsafe { File::from_raw_fd(raw_fd) })
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::FromRawHandle;
+        if raw_fd <= 0 {
+            return Err(DownloadEngineError::InvalidFileDescriptor);
+        }
+        Ok(unsafe { File::from_raw_handle(raw_fd as usize as *mut _) })
+    }
+}

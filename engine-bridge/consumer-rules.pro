@@ -1,0 +1,5 @@
+-keep class com.sun.jna.** { *; }
+-keepclassmembers class * extends com.sun.jna.** { *; }
+-keep class com.vr.jetvee.engine.** { *; }
+-keepclassmembers class com.vr.jetvee.engine.** { *; }
+-dontwarn com.sun.jna.**
