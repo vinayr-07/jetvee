@@ -534,6 +534,25 @@ fun DownloadCard(
                 )
             }
 
+            Spacer(modifier = Modifier.height(6.dp))
+
+            val startStr = formatDownloadTimestamp(job.createdAt)
+            val endStr = job.completedAt?.let { formatDownloadTimestamp(it) }
+            val timingSummary = if (endStr != null && job.completedAt != null) {
+                val tookStr = formatDownloadDuration(job.completedAt!! - job.createdAt)
+                "Start: $startStr • End: $endStr • Took: $tookStr"
+            } else if (job.status == DownloadStatus.DOWNLOADING) {
+                val elapsedStr = formatDownloadDuration(System.currentTimeMillis() - job.createdAt)
+                "Start: $startStr • Elapsed: $elapsedStr"
+            } else {
+                "Start: $startStr • End: --"
+            }
+            Text(
+                text = timingSummary,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
             Spacer(modifier = Modifier.height(8.dp))
 
             Row(

@@ -74,6 +74,7 @@ pub struct TaskSharedSignals<'a> {
     pub download_id: &'a str,
     pub expected_total_size: &'a AtomicU64,
     pub is_active: &'a AtomicBool,
+    pub single_stream_active: &'a AtomicBool,
     pub pause_notify: &'a Notify,
     pub start_instant: Instant,
     pub resolved_url: &'a parking_lot::RwLock<String>,
@@ -203,9 +204,14 @@ impl HttpWorker {
                 req_builder = req_builder.uri(full_uri);
             }
 
-            if end_offset != u64::MAX {
-                req_builder =
-                    req_builder.header("Range", format!("bytes={}-{}", start_offset, end_offset));
+            let single_stream = signals.single_stream_active.load(Ordering::Acquire);
+            if !single_stream {
+                if end_offset != u64::MAX {
+                    req_builder = req_builder
+                        .header("Range", format!("bytes={}-{}", start_offset, end_offset));
+                } else if start_offset > 0 {
+                    req_builder = req_builder.header("Range", format!("bytes={}-", start_offset));
+                }
             } else if start_offset > 0 {
                 req_builder = req_builder.header("Range", format!("bytes={}-", start_offset));
             }
@@ -335,17 +341,26 @@ impl HttpWorker {
                 })?;
             }
 
-            // Critical integrity guard: if we asked for non-zero offset Range and server ignored Range (returned 200 OK)
+            // Critical integrity guard: if server ignored Range (returned 200 OK):
+            // - If already in single-stream mode starting at offset 0, stream the 200 OK body directly.
+            // - Otherwise trigger single-stream fallback and let one worker restart cleanly from offset 0.
             if status == hyper::StatusCode::OK {
-                *conn_slot = None;
                 let content_len = resp
                     .headers()
                     .get("content-length")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.parse::<u64>().ok());
-                return Ok(ChunkOutcome::ServerReturnedFullOk {
-                    content_length: content_len,
-                });
+                if !(signals.single_stream_active.load(Ordering::Acquire) && start_offset == 0) {
+                    *conn_slot = None;
+                    return Ok(ChunkOutcome::ServerReturnedFullOk {
+                        content_length: content_len,
+                    });
+                }
+                if let Some(len) = content_len {
+                    if len > 0 {
+                        signals.expected_total_size.store(len, Ordering::Release);
+                    }
+                }
             }
 
             // Validate ETag mutation invariant
@@ -398,15 +413,15 @@ impl HttpWorker {
         let mut buf_base_offset = current_offset;
         let mut last_speed_window = Instant::now();
         let mut bytes_in_window = 0u64;
-        // Single coarse idle deadline per response (reset at most every 250ms) eliminates
-        // per-frame timer-wheel churn and shared Notify mutex contention across 512 workers.
+        // Register pause waiter and idle deadline once per response rather than per-frame
+        // to eliminate Notify mutex contention across high-concurrency worker pools.
+        let pause_notified = signals.pause_notify.notified();
+        tokio::pin!(pause_notified);
+        pause_notified.as_mut().enable();
         let idle_sleep = tokio::time::sleep(IDLE_FRAME_TIMEOUT);
         tokio::pin!(idle_sleep);
 
         loop {
-            let pause_notified = signals.pause_notify.notified();
-            tokio::pin!(pause_notified);
-            pause_notified.as_mut().enable();
             if !signals.is_active.load(Ordering::Relaxed) {
                 Self::flush_pending_buf(
                     &self.disk_writer,
@@ -522,7 +537,6 @@ impl HttpWorker {
                 if win_elapsed >= 0.25 {
                     let inst_bps = ((bytes_in_window as f64) / win_elapsed) as u64;
                     chunk.current_speed_bps.store(inst_bps, Ordering::Relaxed);
-                    self.dns_cache.report_ip_success(remote_addr, 0.0, inst_bps);
                     bytes_in_window = 0;
                     last_speed_window = Instant::now();
                     idle_sleep
@@ -538,6 +552,10 @@ impl HttpWorker {
                         pooled_buf.take(),
                     )
                     .await?;
+                    let chunk_speed = chunk.current_speed_bps.load(Ordering::Relaxed);
+                    if chunk_speed > 0 {
+                        self.dns_cache.report_ip_success(remote_addr, 0.0, chunk_speed);
+                    }
                     // If a thief truncated this chunk's end mid-body on HTTP/1.1, drop socket rather
                     // than leaving unread server bytes on the persistent stream (HTTP/2 safely cancels stream).
                     let truncated_early = accept_len < data.len();
@@ -646,7 +664,7 @@ impl HttpWorker {
             }
 
             let mut h1_builder = hyper::client::conn::http1::Builder::new();
-            h1_builder.max_buf_size(256 * 1024);
+            h1_builder.max_buf_size(1024 * 1024);
             let (sender, conn) =
                 h1_builder
                     .handshake(io)
@@ -671,7 +689,7 @@ impl HttpWorker {
         } else {
             let io = hyper_util::rt::TokioIo::new(tcp_stream);
             let mut h1_builder = hyper::client::conn::http1::Builder::new();
-            h1_builder.max_buf_size(256 * 1024);
+            h1_builder.max_buf_size(1024 * 1024);
             let (sender, conn) =
                 h1_builder
                     .handshake(io)
@@ -983,22 +1001,33 @@ impl HttpWorker {
     /// Native URL probe using Rust's DNS cache & TLS session store so probing warms up
     /// DNS + TLS 1.3 tickets and resolves redirects before workers start.
     pub async fn probe_url(&self, raw_url: &str, headers: &[(String, String)]) -> ProbeResult {
+        self.probe_url_with_conn(raw_url, headers).await.0
+    }
+
+    pub async fn probe_url_with_conn(
+        &self,
+        raw_url: &str,
+        headers: &[(String, String)],
+    ) -> (ProbeResult, Option<PersistentConn>) {
         let trimmed = raw_url.trim();
         let mut current_url = match Url::parse(trimmed) {
             Ok(u) if u.scheme() == "http" || u.scheme() == "https" => u,
             _ => {
-                return ProbeResult {
-                    resolved_url: trimmed.to_string(),
-                    content_length: -1,
-                    file_name: "download".to_string(),
-                    mime_type: "application/octet-stream".to_string(),
-                    accepts_ranges: false,
-                    etag: None,
-                    last_modified: None,
-                    error_message: Some(
-                        "Invalid URL scheme. Must begin with http:// or https://".to_string(),
-                    ),
-                };
+                return (
+                    ProbeResult {
+                        resolved_url: trimmed.to_string(),
+                        content_length: -1,
+                        file_name: "download".to_string(),
+                        mime_type: "application/octet-stream".to_string(),
+                        accepts_ranges: false,
+                        etag: None,
+                        last_modified: None,
+                        error_message: Some(
+                            "Invalid URL scheme. Must begin with http:// or https://".to_string(),
+                        ),
+                    },
+                    None,
+                );
             }
         };
 
@@ -1010,16 +1039,19 @@ impl HttpWorker {
             let host = match current_url.host_str() {
                 Some(h) => h.to_string(),
                 None => {
-                    return ProbeResult {
-                        resolved_url: current_url.to_string(),
-                        content_length: -1,
-                        file_name: "download".to_string(),
-                        mime_type: "application/octet-stream".to_string(),
-                        accepts_ranges: false,
-                        etag: None,
-                        last_modified: None,
-                        error_message: Some("Missing hostname".to_string()),
-                    };
+                    return (
+                        ProbeResult {
+                            resolved_url: current_url.to_string(),
+                            content_length: -1,
+                            file_name: "download".to_string(),
+                            mime_type: "application/octet-stream".to_string(),
+                            accepts_ranges: false,
+                            etag: None,
+                            last_modified: None,
+                            error_message: Some("Missing hostname".to_string()),
+                        },
+                        None,
+                    );
                 }
             };
             let scheme = current_url.scheme().to_string();
@@ -1030,28 +1062,34 @@ impl HttpWorker {
             let addrs = match self.dns_cache.resolve(&host, port).await {
                 Ok(a) if !a.is_empty() => a,
                 Ok(_) => {
-                    return ProbeResult {
-                        resolved_url: current_url.to_string(),
-                        content_length: -1,
-                        file_name: "download".to_string(),
-                        mime_type: "application/octet-stream".to_string(),
-                        accepts_ranges: false,
-                        etag: None,
-                        last_modified: None,
-                        error_message: Some(format!("No IP addresses found for {}", host)),
-                    };
+                    return (
+                        ProbeResult {
+                            resolved_url: current_url.to_string(),
+                            content_length: -1,
+                            file_name: "download".to_string(),
+                            mime_type: "application/octet-stream".to_string(),
+                            accepts_ranges: false,
+                            etag: None,
+                            last_modified: None,
+                            error_message: Some(format!("No IP addresses found for {}", host)),
+                        },
+                        None,
+                    );
                 }
                 Err(e) => {
-                    return ProbeResult {
-                        resolved_url: current_url.to_string(),
-                        content_length: -1,
-                        file_name: "download".to_string(),
-                        mime_type: "application/octet-stream".to_string(),
-                        accepts_ranges: false,
-                        etag: None,
-                        last_modified: None,
-                        error_message: Some(format!("DNS failed: {}", e)),
-                    };
+                    return (
+                        ProbeResult {
+                            resolved_url: current_url.to_string(),
+                            content_length: -1,
+                            file_name: "download".to_string(),
+                            mime_type: "application/octet-stream".to_string(),
+                            accepts_ranges: false,
+                            etag: None,
+                            last_modified: None,
+                            error_message: Some(format!("DNS failed: {}", e)),
+                        },
+                        None,
+                    );
                 }
             };
 
@@ -1061,16 +1099,19 @@ impl HttpWorker {
             {
                 Ok(c) => c,
                 Err(e) => {
-                    return ProbeResult {
-                        resolved_url: current_url.to_string(),
-                        content_length: -1,
-                        file_name: "download".to_string(),
-                        mime_type: "application/octet-stream".to_string(),
-                        accepts_ranges: false,
-                        etag: None,
-                        last_modified: None,
-                        error_message: Some(e.to_string()),
-                    };
+                    return (
+                        ProbeResult {
+                            resolved_url: current_url.to_string(),
+                            content_length: -1,
+                            file_name: "download".to_string(),
+                            mime_type: "application/octet-stream".to_string(),
+                            accepts_ranges: false,
+                            etag: None,
+                            last_modified: None,
+                            error_message: Some(e.to_string()),
+                        },
+                        None,
+                    );
                 }
             };
 
@@ -1097,44 +1138,53 @@ impl HttpWorker {
             let req = match builder.body(Empty::<Bytes>::new()) {
                 Ok(r) => r,
                 Err(e) => {
-                    return ProbeResult {
-                        resolved_url: current_url.to_string(),
-                        content_length: -1,
-                        file_name: "download".to_string(),
-                        mime_type: "application/octet-stream".to_string(),
-                        accepts_ranges: false,
-                        etag: None,
-                        last_modified: None,
-                        error_message: Some(e.to_string()),
-                    };
+                    return (
+                        ProbeResult {
+                            resolved_url: current_url.to_string(),
+                            content_length: -1,
+                            file_name: "download".to_string(),
+                            mime_type: "application/octet-stream".to_string(),
+                            accepts_ranges: false,
+                            etag: None,
+                            last_modified: None,
+                            error_message: Some(e.to_string()),
+                        },
+                        None,
+                    );
                 }
             };
 
             let resp = match tokio::time::timeout(HEADER_TIMEOUT, conn.send_get(req)).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
-                    return ProbeResult {
-                        resolved_url: current_url.to_string(),
-                        content_length: -1,
-                        file_name: "download".to_string(),
-                        mime_type: "application/octet-stream".to_string(),
-                        accepts_ranges: false,
-                        etag: None,
-                        last_modified: None,
-                        error_message: Some(e.to_string()),
-                    };
+                    return (
+                        ProbeResult {
+                            resolved_url: current_url.to_string(),
+                            content_length: -1,
+                            file_name: "download".to_string(),
+                            mime_type: "application/octet-stream".to_string(),
+                            accepts_ranges: false,
+                            etag: None,
+                            last_modified: None,
+                            error_message: Some(e.to_string()),
+                        },
+                        None,
+                    );
                 }
                 Err(_) => {
-                    return ProbeResult {
-                        resolved_url: current_url.to_string(),
-                        content_length: -1,
-                        file_name: "download".to_string(),
-                        mime_type: "application/octet-stream".to_string(),
-                        accepts_ranges: false,
-                        etag: None,
-                        last_modified: None,
-                        error_message: Some("Timed out probing URL".to_string()),
-                    };
+                    return (
+                        ProbeResult {
+                            resolved_url: current_url.to_string(),
+                            content_length: -1,
+                            file_name: "download".to_string(),
+                            mime_type: "application/octet-stream".to_string(),
+                            accepts_ranges: false,
+                            etag: None,
+                            last_modified: None,
+                            error_message: Some("Timed out probing URL".to_string()),
+                        },
+                        None,
+                    );
                 }
             };
 
@@ -1143,16 +1193,19 @@ impl HttpWorker {
                 if let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) {
                     redirect_count += 1;
                     if redirect_count > max_redirects {
-                        return ProbeResult {
-                            resolved_url: current_url.to_string(),
-                            content_length: -1,
-                            file_name: "download".to_string(),
-                            mime_type: "application/octet-stream".to_string(),
-                            accepts_ranges: false,
-                            etag: None,
-                            last_modified: None,
-                            error_message: Some("Too many redirects".to_string()),
-                        };
+                        return (
+                            ProbeResult {
+                                resolved_url: current_url.to_string(),
+                                content_length: -1,
+                                file_name: "download".to_string(),
+                                mime_type: "application/octet-stream".to_string(),
+                                accepts_ranges: false,
+                                etag: None,
+                                last_modified: None,
+                                error_message: Some("Too many redirects".to_string()),
+                            },
+                            None,
+                        );
                     }
                     if let Ok(next) = current_url.join(loc) {
                         current_url = next;
@@ -1167,16 +1220,19 @@ impl HttpWorker {
             }
 
             if code < 200 || code >= 300 {
-                return ProbeResult {
-                    resolved_url: current_url.to_string(),
-                    content_length: -1,
-                    file_name: "download".to_string(),
-                    mime_type: "application/octet-stream".to_string(),
-                    accepts_ranges: false,
-                    etag: None,
-                    last_modified: None,
-                    error_message: Some(format!("Server returned HTTP status {}", code)),
-                };
+                return (
+                    ProbeResult {
+                        resolved_url: current_url.to_string(),
+                        content_length: -1,
+                        file_name: "download".to_string(),
+                        mime_type: "application/octet-stream".to_string(),
+                        accepts_ranges: false,
+                        etag: None,
+                        last_modified: None,
+                        error_message: Some(format!("Server returned HTTP status {}", code)),
+                    },
+                    None,
+                );
             }
 
             let hdrs = resp.headers();
@@ -1220,22 +1276,36 @@ impl HttpWorker {
                 }
             }
 
+            let server_wants_close = hdrs
+                .get("connection")
+                .and_then(|v| v.to_str().ok())
+                .map_or(false, |v| v.to_ascii_lowercase().contains("close"));
+
             let file_name = Self::extract_filename(&current_url, disposition.as_deref(), &mime);
             // Drive response body briefly (0B for HEAD, 1B for GET 0-0) so rustls processes any
             // post-handshake TLS 1.3 NewSessionTicket before parallel workers launch.
             let _ =
                 tokio::time::timeout(Duration::from_millis(50), resp.into_body().collect()).await;
 
-            return ProbeResult {
-                resolved_url: current_url.to_string(),
-                content_length: length,
-                file_name,
-                mime_type: mime,
-                accepts_ranges,
-                etag,
-                last_modified,
-                error_message: None,
+            let reusable_conn = if !server_wants_close && !use_get_range {
+                Some(conn)
+            } else {
+                None
             };
+
+            return (
+                ProbeResult {
+                    resolved_url: current_url.to_string(),
+                    content_length: length,
+                    file_name,
+                    mime_type: mime,
+                    accepts_ranges,
+                    etag,
+                    last_modified,
+                    error_message: None,
+                },
+                reusable_conn,
+            );
         }
     }
 

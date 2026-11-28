@@ -50,7 +50,9 @@ impl RangeChunk {
 
     pub fn current_len(&self) -> u64 {
         let end = self.end_offset.load(Ordering::Acquire);
-        if end >= self.start_offset {
+        if end == u64::MAX {
+            self.written_bytes.load(Ordering::Acquire)
+        } else if end >= self.start_offset {
             end - self.start_offset + 1
         } else {
             0
@@ -103,6 +105,15 @@ impl RangeChunk {
     }
 }
 
+#[derive(Debug)]
+pub struct SupervisorSnapshot {
+    pub downloaded_bytes: u64,
+    pub is_finished: bool,
+    pub has_pending_or_active: bool,
+    pub total_chunks: u32,
+    pub stalled_victims: Vec<(Arc<RangeChunk>, u64)>,
+}
+
 pub struct RangeManager {
     pub total_size: AtomicU64,
     pub chunk_size: u64,
@@ -130,8 +141,8 @@ impl RangeManager {
             };
         }
 
-        // Split into macro-parts (`total_size / target_workers`). Allow down to 64 KiB parts at
-        // high concurrency tiers (>= 256) so all 512 workers engage immediately even on >= 32 MiB files.
+        // Split into macro-parts (`total_size / target_workers`) so each socket streams continuously
+        // without per-chunk HTTP request RTT gaps. Allow down to 64 KiB parts at >= 256 workers.
         let chunk_size = if target_workers <= 1 {
             nominal_chunk_size.max(256 * 1024).min(total_size)
         } else {
@@ -331,6 +342,11 @@ impl RangeManager {
             if status == ChunkStatus::Assigned {
                 let remaining = chunk.remaining_bytes();
                 if remaining >= min_split_bytes * 2 {
+                    // Only skip stealing if a healthy worker is < 0.5s from finishing.
+                    let speed = chunk.current_speed_bps.load(Ordering::Relaxed);
+                    if speed > 0 && remaining <= speed / 2 {
+                        continue;
+                    }
                     if best_idx
                         .as_ref()
                         .map_or(true, |(_, best_rem)| remaining > *best_rem)
@@ -610,5 +626,40 @@ impl RangeManager {
             .filter(|c| *c.status.read() == ChunkStatus::Completed)
             .count() as u32;
         (completed, total)
+    }
+
+    /// Computes all supervisor metrics and stalled-chunk candidates in a single `chunks.read()` pass.
+    pub fn supervisor_snapshot(&self, now_ms: u64, stall_threshold_ms: u64) -> SupervisorSnapshot {
+        let chunks = self.chunks.read();
+        let mut downloaded_bytes = 0u64;
+        let mut all_completed = !chunks.is_empty();
+        let mut has_pending_or_active = false;
+        let mut stalled_victims = Vec::new();
+
+        for c in chunks.iter() {
+            downloaded_bytes += c.written_bytes.load(Ordering::Relaxed);
+            let status = *c.status.read();
+            if status != ChunkStatus::Completed {
+                all_completed = false;
+            }
+            if status == ChunkStatus::Pending || status == ChunkStatus::Assigned {
+                has_pending_or_active = true;
+            }
+            if status == ChunkStatus::Assigned {
+                let last_ms = c.last_progress_ms.load(Ordering::Relaxed);
+                let idle_for = now_ms.saturating_sub(last_ms);
+                if last_ms > 0 && idle_for >= stall_threshold_ms {
+                    stalled_victims.push((Arc::clone(c), c.generation.load(Ordering::Acquire)));
+                }
+            }
+        }
+
+        SupervisorSnapshot {
+            downloaded_bytes,
+            is_finished: all_completed,
+            has_pending_or_active,
+            total_chunks: chunks.len() as u32,
+            stalled_victims,
+        }
     }
 }

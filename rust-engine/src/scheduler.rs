@@ -77,7 +77,7 @@ impl AdaptiveConcurrencyController {
         self.prefer_http2
     }
 
-    /// Evaluates ramp progression and HTTP 429/503 server throttling.
+    /// Evaluates ramp progression and HTTP 429/503 server throttling without cutting workers on transient variance.
     pub fn on_tick(
         &mut self,
         _now_speed_bps: u64,

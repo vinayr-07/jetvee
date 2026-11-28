@@ -10,6 +10,7 @@ import android.provider.MediaStore
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.channels.FileChannel
 
 class FileManager(private val context: Context) {
 
@@ -76,15 +77,9 @@ class FileManager(private val context: Context) {
             if (uri != null) {
                 try {
                     context.contentResolver.openFileDescriptor(uri, "w")?.use { pfd ->
-                        FileInputStream(stagedFile).use { input ->
-                            FileOutputStream(pfd.fileDescriptor).use { output ->
-                                val buffer = ByteArray(2 * 1024 * 1024)
-                                while (true) {
-                                    val read = input.read(buffer)
-                                    if (read == -1) break
-                                    output.write(buffer, 0, read)
-                                }
-                                output.flush()
+                        FileInputStream(stagedFile).channel.use { src ->
+                            FileOutputStream(pfd.fileDescriptor).channel.use { dst ->
+                                transferChannel(src, dst)
                             }
                         }
                     }
@@ -98,16 +93,51 @@ class FileManager(private val context: Context) {
             }
         }
 
-        // Guaranteed fallback to app external downloads dir
+        // Guaranteed fallback to app external downloads dir (O(1) rename when on same filesystem)
         val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
         val jetveeDir = File(baseDir, "Jetvee").apply { mkdirs() }
         val finalFile = File(jetveeDir, fileName)
         if (finalFile.exists()) {
             finalFile.delete()
         }
-        stagedFile.copyTo(finalFile, overwrite = true)
-        stagedFile.delete()
+        if (!stagedFile.renameTo(finalFile)) {
+            transferFile(stagedFile, finalFile)
+            stagedFile.delete()
+        }
         return Uri.fromFile(finalFile)
+    }
+
+    companion object {
+        internal fun transferFile(srcFile: File, dstFile: File) {
+            FileInputStream(srcFile).channel.use { src ->
+                FileOutputStream(dstFile).channel.use { dst ->
+                    transferChannel(src, dst)
+                }
+            }
+        }
+
+        internal fun transferChannel(src: FileChannel, dst: FileChannel) {
+            val totalSize = src.size()
+            var position = 0L
+            while (position < totalSize) {
+                val transferred = src.transferTo(position, totalSize - position, dst)
+                if (transferred <= 0L) {
+                    // Fallback if transferTo returns 0 on a non-zero remaining range
+                    val remaining = (totalSize - position).coerceAtMost(2L * 1024L * 1024L).toInt()
+                    val buf = java.nio.ByteBuffer.allocateDirect(remaining)
+                    val read = src.read(buf, position)
+                    if (read <= 0) break
+                    buf.flip()
+                    while (buf.hasRemaining()) {
+                        dst.write(buf)
+                    }
+                    position += read
+                } else {
+                    position += transferred
+                }
+            }
+            dst.force(false)
+        }
     }
 
     fun createDownloadDestination(fileName: String, mimeType: String = "application/octet-stream"): Pair<Uri, Int> {
@@ -134,7 +164,7 @@ class FileManager(private val context: Context) {
         return Pair(Uri.fromFile(targetFile), pfd.detachFd())
     }
 
-    private fun resolveMimeType(fileName: String, mimeType: String): String {
+    internal fun resolveMimeType(fileName: String, mimeType: String): String {
         val ext = fileName.substringAfterLast('.', "").lowercase()
         return if (mimeType.isNotBlank() && mimeType != "application/octet-stream") {
             mimeType

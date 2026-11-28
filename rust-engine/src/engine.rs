@@ -32,6 +32,7 @@ pub struct DownloadTask {
     pub range_manager: Arc<RangeManager>,
     pub speed_estimator: RwLock<EwmaSpeedEstimator>,
     pub is_active: AtomicBool,
+    pub single_stream_active: AtomicBool,
     pub is_completed: AtomicBool,
     pub is_flushed: AtomicBool,
     pub error_message: RwLock<Option<String>>,
@@ -107,9 +108,9 @@ impl NativeDownloadEngine {
     pub fn new(concurrency_tier: u32, max_memory_mb: usize) -> Arc<Self> {
         Self::ensure_max_fd_limit();
         let (writer, handles) = DiskWriter::new(4096);
-        // 128 KiB coalescing buffers provide 2,048 pool buffers at 256 MiB (zero starvation across 512 sockets)
-        // while still batching multi-buffer pwritev syscalls in DiskWriter shards.
-        let buffer_size = 128 * 1024;
+        // 256 KiB coalescing buffers halve DiskWriter syscalls & pool lock traffic while
+        // still providing 1,024 pool buffers at 256 MiB across up to 512 sockets.
+        let buffer_size = 256 * 1024;
         let max_memory = max_memory_mb.max(32) * 1024 * 1024;
 
         Arc::new(Self {
@@ -225,6 +226,7 @@ impl NativeDownloadEngine {
             range_manager: range_mgr,
             speed_estimator: RwLock::new(estimator),
             is_active: AtomicBool::new(false),
+            single_stream_active: AtomicBool::new(false),
             is_completed: AtomicBool::new(already_done),
             is_flushed: AtomicBool::new(already_done),
             error_message: RwLock::new(None),
@@ -370,8 +372,12 @@ impl NativeDownloadEngine {
                 break;
             }
 
-            // 2. Check completion and execute guaranteed DiskWriter flush barrier
-            if task.range_manager.is_finished() {
+            // 2. Single-pass RangeManager snapshot for completion, stall detection, and AIMD telemetry
+            let now_ms = task.start_instant.elapsed().as_millis() as u64;
+            let sup = task.range_manager.supervisor_snapshot(now_ms, 10_000);
+
+            // Check completion and execute guaranteed DiskWriter flush barrier
+            if sup.is_finished {
                 if let Err(flush_err) = self.disk_writer.flush_download(&task.id).await {
                     *task.error_message.write() = Some(flush_err);
                 } else {
@@ -384,7 +390,7 @@ impl NativeDownloadEngine {
             }
 
             // Stop early if remaining chunks permanently failed
-            if !task.range_manager.has_pending_or_active() {
+            if !sup.has_pending_or_active {
                 *task.error_message.write() =
                     Some("All remaining range chunks failed after retries".to_string());
                 task.is_active.store(false, Ordering::SeqCst);
@@ -398,13 +404,14 @@ impl NativeDownloadEngine {
             } else {
                 self.worker_pool.current_tier().max(1)
             };
-            let downloaded = task.range_manager.progress_bytes();
+            let downloaded = sup.downloaded_bytes;
             let now_speed = task.speed_estimator.write().update(downloaded);
             let throttle_hits = task.throttle_hits.load(Ordering::Relaxed);
             let active_now = task.active_task_workers.load(Ordering::Relaxed);
+            let observed_rtt = self.dns_cache.average_rtt_ms();
 
             let (desired_workers, prefer_h2) =
-                controller.on_tick(now_speed, active_now, 0.0, throttle_hits, user_cap);
+                controller.on_tick(now_speed, active_now, observed_rtt, throttle_hits, user_cap);
 
             task.current_optimal_workers
                 .store(desired_workers, Ordering::Release);
@@ -424,11 +431,7 @@ impl NativeDownloadEngine {
             }
 
             // 4. Dead/hung socket replacement (only if stalled >= 10s with 0 bytes; never kill active slow workers)
-            let now_ms = task.start_instant.elapsed().as_millis() as u64;
-            let victims = task
-                .range_manager
-                .find_slow_or_stalled_chunks(now_ms, 10_000);
-            for (victim, _gen) in victims.into_iter().take(2) {
+            for (victim, _gen) in sup.stalled_victims.into_iter().take(2) {
                 if task
                     .range_manager
                     .cancel_and_requeue_slow_chunk(&victim, now_ms)
@@ -439,8 +442,7 @@ impl NativeDownloadEngine {
             }
 
             // 5. Speculative Tail Hedging (capped by ~10% hedge budget & <= 2 active hedges)
-            let (_, total_chunks) = task.range_manager.completed_chunks_count();
-            let max_budget = (total_chunks / 10).max(2);
+            let max_budget = (sup.total_chunks / 10).max(2);
             if task.hedges_triggered.load(Ordering::Relaxed) < max_budget {
                 let active_hedge_len = active_hedges.lock().len();
                 if active_hedge_len < 2 {
@@ -548,6 +550,7 @@ impl NativeDownloadEngine {
                     download_id: &task.id,
                     expected_total_size: &task.range_manager.total_size,
                     is_active: &task.is_active,
+                    single_stream_active: &task.single_stream_active,
                     pause_notify: &task.pause_notify,
                     start_instant: task.start_instant,
                     resolved_url: &task.resolved_url,
@@ -585,7 +588,7 @@ impl NativeDownloadEngine {
                     }
                     Ok(ChunkOutcome::ServerReturnedFullOk { content_length }) => {
                         // Server ignored Range header: safely reset to 1 sequential stream from offset 0
-                        if worker_id == 0 {
+                        if !task.single_stream_active.swap(true, Ordering::SeqCst) {
                             task.range_manager.fallback_to_single_stream(content_length);
                             task.range_manager
                                 .unknown_size_mode

@@ -14,6 +14,7 @@ pub struct BufferPool {
 pub struct PooledBuffer {
     data: Option<Vec<u8>>,
     pool: Arc<BufferPool>,
+    tracked: bool,
 }
 
 impl BufferPool {
@@ -39,6 +40,7 @@ impl BufferPool {
                 return Some(PooledBuffer {
                     data: Some(buf),
                     pool: Arc::clone(self),
+                    tracked: true,
                 });
             }
         }
@@ -63,11 +65,12 @@ impl BufferPool {
         Some(PooledBuffer {
             data: Some(buf),
             pool: Arc::clone(self),
+            tracked: true,
         })
     }
 
     /// Zero-stall async buffer checkout: briefly yields at most 1ms if pool hits memory cap,
-    /// falling back immediately to a 128 KiB overflow buffer rather than stalling TCP streams.
+    /// falling back immediately to a pooled-size overflow buffer rather than stalling TCP streams.
     pub async fn checkout_async(self: &Arc<Self>) -> PooledBuffer {
         if let Some(buf) = self.checkout() {
             return buf;
@@ -82,10 +85,11 @@ impl BufferPool {
             return buf;
         }
 
-        let buf = Vec::with_capacity(128 * 1024);
+        let buf = Vec::with_capacity(self.buffer_size);
         PooledBuffer {
             data: Some(buf),
             pool: Arc::clone(self),
+            tracked: false,
         }
     }
 
@@ -158,7 +162,9 @@ impl PooledBuffer {
 impl Drop for PooledBuffer {
     fn drop(&mut self) {
         if let Some(buf) = self.data.take() {
-            self.pool.return_buffer(buf);
+            if self.tracked {
+                self.pool.return_buffer(buf);
+            }
         }
     }
 }

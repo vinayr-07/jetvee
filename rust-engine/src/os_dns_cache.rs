@@ -154,11 +154,13 @@ impl OsDnsCache {
             .and_modify(|s| {
                 s.consecutive_failures = 0;
                 s.cooldown_until = None;
-                s.ewma_rtt_ms = if s.ewma_rtt_ms <= 0.0 {
-                    rtt_ms
-                } else {
-                    0.3 * rtt_ms + 0.7 * s.ewma_rtt_ms
-                };
+                if rtt_ms > 0.0 {
+                    s.ewma_rtt_ms = if s.ewma_rtt_ms <= 0.0 {
+                        rtt_ms
+                    } else {
+                        0.3 * rtt_ms + 0.7 * s.ewma_rtt_ms
+                    };
+                }
                 if speed_bps > 0 {
                     s.ewma_speed_bps = if s.ewma_speed_bps <= 0.0 {
                         speed_bps as f64
@@ -168,7 +170,7 @@ impl OsDnsCache {
                 }
             })
             .or_insert(IpHealthStats {
-                ewma_rtt_ms: rtt_ms.max(1.0),
+                ewma_rtt_ms: if rtt_ms > 0.0 { rtt_ms.max(1.0) } else { 50.0 },
                 ewma_speed_bps: speed_bps as f64,
                 consecutive_failures: 0,
                 cooldown_until: None,
@@ -210,6 +212,22 @@ impl OsDnsCache {
             }
         }
         out
+    }
+
+    pub fn average_rtt_ms(&self) -> f64 {
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        for entry in self.ip_health.iter() {
+            if entry.ewma_rtt_ms > 0.0 {
+                sum += entry.ewma_rtt_ms;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            sum / count as f64
+        } else {
+            0.0
+        }
     }
 
     pub fn invalidate_all(&self) {

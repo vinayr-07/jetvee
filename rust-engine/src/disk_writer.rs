@@ -202,14 +202,14 @@ impl DiskWriter {
         total_written: Arc<AtomicU64>,
         vectored_batches: Arc<AtomicU64>,
     ) {
-        let mut pending_writes: Vec<(String, u64, WritePayload)> = Vec::with_capacity(32);
+        let mut pending_writes: Vec<(String, u64, WritePayload)> = Vec::with_capacity(64);
 
         while let Some(first_cmd) = rx.blocking_recv() {
             let mut flush_barriers: Vec<(String, oneshot::Sender<Result<(), String>>)> = Vec::new();
             Self::enqueue_cmd(first_cmd, &mut pending_writes, &mut flush_barriers);
 
             // Drain any ready commands to coalesce contiguous offsets into pwritev batches
-            while pending_writes.len() < 32 && flush_barriers.is_empty() {
+            while pending_writes.len() < 64 && flush_barriers.is_empty() {
                 match rx.try_recv() {
                     Ok(cmd) => Self::enqueue_cmd(cmd, &mut pending_writes, &mut flush_barriers),
                     Err(_) => break,
@@ -263,6 +263,9 @@ impl DiskWriter {
         writes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
         let mut i = 0;
+        let mut cached_dl_id: Option<String> = None;
+        let mut cached_entry: Option<(Arc<File>, Arc<Mutex<Option<String>>>)> = None;
+
         while i < writes.len() {
             let dl_id = &writes[i].0;
             let base_offset = writes[i].1;
@@ -274,13 +277,15 @@ impl DiskWriter {
                 j += 1;
             }
 
-            let file_entry = {
+            if cached_dl_id.as_deref() != Some(dl_id.as_str()) {
+                cached_dl_id = Some(dl_id.clone());
                 let map = files.read();
-                map.get(dl_id)
-                    .map(|r| (Arc::clone(&r.file), Arc::clone(&r.last_error)))
-            };
+                cached_entry = map
+                    .get(dl_id)
+                    .map(|r| (Arc::clone(&r.file), Arc::clone(&r.last_error)));
+            }
 
-            if let Some((file, err_slot)) = file_entry {
+            if let Some((ref file, ref err_slot)) = cached_entry {
                 let slices: Vec<IoSlice<'_>> = writes[i..j]
                     .iter()
                     .map(|w| IoSlice::new(w.2.as_slice()))
@@ -291,7 +296,7 @@ impl DiskWriter {
                     vectored_batches.fetch_add((j - i - 1) as u64, Ordering::Relaxed);
                 }
 
-                match Self::write_vectored_at(&file, base_offset, &slices) {
+                match Self::write_vectored_at(file, base_offset, &slices) {
                     Ok(()) => {
                         total_written.fetch_add(batch_len as u64, Ordering::Relaxed);
                     }
@@ -330,21 +335,25 @@ impl DiskWriter {
         let mut slice_byte_off = 0usize;
 
         while slice_idx < slices.len() {
-            let mut iovecs: Vec<libc::iovec> =
-                Vec::with_capacity((slices.len() - slice_idx).min(16));
+            let mut iovecs = [libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            }; 16];
+            let mut iov_count = 0usize;
             for s in &slices[slice_idx..slices.len().min(slice_idx + 16)] {
                 let bytes: &[u8] = s.as_ref();
-                let start = if iovecs.is_empty() { slice_byte_off } else { 0 };
+                let start = if iov_count == 0 { slice_byte_off } else { 0 };
                 let part = &bytes[start..];
                 if !part.is_empty() {
-                    iovecs.push(libc::iovec {
+                    iovecs[iov_count] = libc::iovec {
                         iov_base: part.as_ptr() as *mut libc::c_void,
                         iov_len: part.len(),
-                    });
+                    };
+                    iov_count += 1;
                 }
             }
 
-            if iovecs.is_empty() {
+            if iov_count == 0 {
                 break;
             }
 
@@ -352,7 +361,7 @@ impl DiskWriter {
                 libc::pwritev(
                     fd,
                     iovecs.as_ptr(),
-                    iovecs.len() as libc::c_int,
+                    iov_count as libc::c_int,
                     cur_offset as libc::off_t,
                 )
             };

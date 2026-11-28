@@ -704,3 +704,83 @@ async fn test_full_512_concurrent_connections_saturation() {
 
     server_handle.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_full_200_ok_single_stream_fallback_integrity() {
+    let total_size: usize = 512 * 1024 + 321;
+    let test_data: Arc<Vec<u8>> = Arc::new(
+        (0..total_size)
+            .map(|i| ((i * 13 + 9) % 256) as u8)
+            .collect(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = listener.local_addr().unwrap();
+    let server_data = Arc::clone(&test_data);
+
+    let server_handle = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = match listener.accept().await {
+                Ok(conn) => conn,
+                Err(_) => break,
+            };
+            let data = Arc::clone(&server_data);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                if let Ok(n) = socket.read(&mut buf).await {
+                    if n == 0 {
+                        return;
+                    }
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    if socket.write_all(header.as_bytes()).await.is_ok() {
+                        let _ = socket.write_all(&data).await;
+                        let _ = socket.flush().await;
+                    }
+                }
+            });
+        }
+    });
+
+    let engine = NativeDownloadEngine::new(8, 32);
+    let temp_file = NamedTempFile::new().unwrap();
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .open(temp_file.path())
+        .unwrap();
+
+    let download_id = "test-200-ok-fallback".to_string();
+    let url = format!("http://{}/nonrange.bin", local_addr);
+
+    engine
+        .add_download(download_id.clone(), url, file, total_size as u64, vec![])
+        .await
+        .unwrap();
+    engine.start_download(&download_id).unwrap();
+
+    let t0 = std::time::Instant::now();
+    let mut completed = false;
+    while t0.elapsed() < Duration::from_secs(10) {
+        if let Some(snap) = engine.get_download_snapshot(&download_id) {
+            if snap.status == "Completed" {
+                completed = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert!(completed, "200 OK fallback download failed to complete");
+
+    let mut downloaded = Vec::with_capacity(total_size);
+    File::open(temp_file.path())
+        .unwrap()
+        .read_to_end(&mut downloaded)
+        .unwrap();
+    assert_eq!(downloaded, *test_data, "200 OK fallback data mismatch!");
+
+    server_handle.abort();
+}
