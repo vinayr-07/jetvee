@@ -13,12 +13,75 @@ pub enum ChunkStatus {
 }
 
 #[derive(Debug)]
+struct ContiguousRangeTracker {
+    base: u64,
+    contig_len: u64,
+    out_of_order: Vec<(u64, u64)>,
+}
+
+impl ContiguousRangeTracker {
+    fn new(base: u64, initial_contig: u64) -> Self {
+        Self {
+            base,
+            contig_len: initial_contig,
+            out_of_order: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, offset: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let end = offset.saturating_add(len);
+        let mut contig_end = self.base.saturating_add(self.contig_len);
+        if end <= contig_end {
+            return;
+        }
+        if offset <= contig_end {
+            self.contig_len = end.saturating_sub(self.base);
+            contig_end = end;
+            // Coalesce any queued out-of-order intervals now contiguous
+            self.out_of_order.sort_by_key(|r| r.0);
+            let mut remaining = Vec::new();
+            for (s, e) in self.out_of_order.drain(..) {
+                if e <= contig_end {
+                    continue;
+                }
+                if s <= contig_end {
+                    contig_end = e;
+                    self.contig_len = contig_end.saturating_sub(self.base);
+                } else {
+                    remaining.push((s, e));
+                }
+            }
+            self.out_of_order = remaining;
+        } else {
+            self.out_of_order.push((offset, end));
+            self.out_of_order.sort_by_key(|r| r.0);
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.out_of_order.len());
+            for (s, e) in self.out_of_order.drain(..) {
+                if let Some(last) = merged.last_mut() {
+                    if s <= last.1 {
+                        last.1 = last.1.max(e);
+                        continue;
+                    }
+                }
+                merged.push((s, e));
+            }
+            self.out_of_order = merged;
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct RangeChunk {
     pub index: u32,
     pub start_offset: u64,
     /// Protected by `range_guard` for exact tail-split shrinking; also readable atomically for snapshots.
     pub end_offset: AtomicU64,
     pub written_bytes: AtomicU64,
+    accepted_contig: Mutex<ContiguousRangeTracker>,
+    pub durable_written_bytes: AtomicU64,
     pub status: RwLock<ChunkStatus>,
     pub assigned_worker_id: AtomicU32,
     pub current_speed_bps: AtomicU64,
@@ -48,6 +111,8 @@ impl RangeChunk {
             start_offset,
             end_offset: AtomicU64::new(end_offset),
             written_bytes: AtomicU64::new(0),
+            accepted_contig: Mutex::new(ContiguousRangeTracker::new(start_offset, 0)),
+            durable_written_bytes: AtomicU64::new(0),
             status: RwLock::new(ChunkStatus::Pending),
             assigned_worker_id: AtomicU32::new(u32::MAX),
             current_speed_bps: AtomicU64::new(0),
@@ -131,6 +196,35 @@ impl RangeChunk {
         if additional_bytes > 0 {
             if let Some(ref total) = self.shared_downloaded {
                 total.fetch_add(additional_bytes, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn record_writer_accepted(&self, offset: u64, len: u64) {
+        self.accepted_contig.lock().record(offset, len);
+    }
+
+    pub fn accepted_contiguous_len(&self) -> u64 {
+        self.accepted_contig.lock().contig_len
+    }
+
+    pub fn rollback_unaccepted_on_requeue(&self) {
+        let _g = self.range_guard.lock();
+        let accepted = self.accepted_contig.lock().contig_len;
+        let current = self.written_bytes.load(Ordering::Acquire);
+        if current > accepted {
+            let delta = current - accepted;
+            self.written_bytes.store(accepted, Ordering::Release);
+            if let Some(ref total) = self.shared_downloaded {
+                let mut cur = total.load(Ordering::Relaxed);
+                loop {
+                    let next = cur.saturating_sub(delta);
+                    match total.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+                    {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
             }
         }
     }
@@ -281,8 +375,16 @@ impl RangeManager {
                 Some(Arc::clone(&total_downloaded)),
             );
             let len = chunk.current_len();
-            let valid_written = s.written_bytes.min(len);
+            let valid_written = if s.end_offset == u64::MAX {
+                s.written_bytes
+            } else {
+                s.written_bytes.min(len)
+            };
             chunk.written_bytes.store(valid_written, Ordering::Release);
+            chunk.record_writer_accepted(s.start_offset, valid_written);
+            chunk
+                .durable_written_bytes
+                .store(valid_written, Ordering::Release);
             total_done += valid_written;
 
             let is_done = s.is_completed || (len > 0 && valid_written >= len);
@@ -593,6 +695,7 @@ impl RangeManager {
         if chunk.generation.load(Ordering::Acquire) != expected_gen {
             return;
         }
+        chunk.rollback_unaccepted_on_requeue();
         let mut status = chunk.status.write();
         if *status == ChunkStatus::Completed {
             return;
@@ -605,6 +708,22 @@ impl RangeManager {
         } else {
             ChunkStatus::Pending
         };
+    }
+
+    /// Returns a chunk to `Pending` when yielding/cancelling a permit wait without counting it
+    /// as a network retry failure.
+    pub fn requeue_unstarted_chunk(&self, chunk: &RangeChunk, expected_gen: u64) {
+        if chunk.generation.load(Ordering::Acquire) != expected_gen {
+            return;
+        }
+        chunk.rollback_unaccepted_on_requeue();
+        let mut status = chunk.status.write();
+        if *status != ChunkStatus::Assigned {
+            return;
+        }
+        chunk.assigned_worker_id.store(u32::MAX, Ordering::Release);
+        chunk.current_speed_bps.store(0, Ordering::Release);
+        *status = ChunkStatus::Pending;
     }
 
     /// Cancels an active slow/stalled worker's generation and returns its chunk to `Pending`
@@ -714,6 +833,81 @@ impl RangeManager {
 
     pub fn progress_bytes(&self) -> u64 {
         self.total_downloaded.load(Ordering::Relaxed)
+    }
+
+    pub fn cancel_all_chunks(&self) {
+        let chunks = self.chunks.read();
+        for c in chunks.iter() {
+            c.generation.fetch_add(1, Ordering::AcqRel);
+            c.cancel_notify.notify_waiters();
+        }
+    }
+
+    pub fn capture_accepted_checkpoint(&self) -> Vec<(Arc<RangeChunk>, u64)> {
+        let chunks = self.chunks.read();
+        chunks
+            .iter()
+            .map(|c| {
+                let len = c.current_len();
+                let accepted = c.accepted_contiguous_len();
+                let clamped = if c.end_offset.load(Ordering::Acquire) == u64::MAX {
+                    accepted
+                } else {
+                    accepted.min(len)
+                };
+                (Arc::clone(c), clamped)
+            })
+            .collect()
+    }
+
+    pub fn commit_durable_checkpoint(
+        &self,
+        captured: &[(Arc<RangeChunk>, u64)],
+    ) -> (u64, Vec<SavedChunkState>) {
+        for (chunk, accepted) in captured {
+            let len = chunk.current_len();
+            let target = if chunk.end_offset.load(Ordering::Acquire) == u64::MAX {
+                *accepted
+            } else {
+                (*accepted).min(len)
+            };
+            chunk.durable_written_bytes.fetch_max(target, Ordering::AcqRel);
+        }
+
+        let chunks = self.chunks.read();
+        let mut total_durable = 0u64;
+        let mut states: Vec<SavedChunkState> = chunks
+            .iter()
+            .map(|c| {
+                let start_offset = c.start_offset;
+                let end_offset = c.end_offset.load(Ordering::Acquire);
+                let len = c.current_len();
+                let durable = if end_offset == u64::MAX {
+                    c.durable_written_bytes.load(Ordering::Acquire)
+                } else {
+                    c.durable_written_bytes.load(Ordering::Acquire).min(len)
+                };
+                total_durable += durable;
+                let is_completed = end_offset != u64::MAX && len > 0 && durable >= len;
+                SavedChunkState {
+                    index: c.index,
+                    start_offset,
+                    end_offset,
+                    written_bytes: durable,
+                    is_completed,
+                }
+            })
+            .collect();
+        states.sort_by_key(|s| s.start_offset);
+        (total_durable, states)
+    }
+
+    pub fn durable_bytes_total(&self) -> u64 {
+        self.chunks
+            .read()
+            .iter()
+            .map(|c| c.durable_written_bytes.load(Ordering::Acquire))
+            .sum()
     }
 
     pub fn snapshot_chunks(&self) -> Vec<(u32, u64, u64, u64, u64, u64, u32, String)> {

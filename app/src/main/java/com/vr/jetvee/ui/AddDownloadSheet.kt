@@ -12,8 +12,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.vr.jetvee.service.UrlMetadata
-import com.vr.jetvee.service.UrlProbe
+import com.vr.jetvee.service.FilenameSanitizer
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -25,43 +24,41 @@ fun AddDownloadSheet(
     onStartDownload: (url: String, fileName: String, totalBytes: Long, concurrencyTier: Int, mimeType: String) -> Unit
 ) {
     var urlText by remember { mutableStateOf("") }
-    var resolvedUrl by remember { mutableStateOf<String?>(null) }
     var fileNameText by remember { mutableStateOf("") }
-    var detectedSize by remember { mutableLongStateOf(0L) }
-    var detectedMime by remember { mutableStateOf("application/octet-stream") }
-    var acceptsRanges by remember { mutableStateOf(false) }
     var selectedConcurrency by remember { mutableIntStateOf(initialConcurrency) }
-    var isProbing by remember { mutableStateOf(false) }
-    var probeError by remember { mutableStateOf<String?>(null) }
-    var hasProbed by remember { mutableStateOf(false) }
 
     val coroutineScope = rememberCoroutineScope()
+    val probeCoordinator = remember(coroutineScope) { ProbeCoordinator(coroutineScope) }
+    val probeState by probeCoordinator.state.collectAsState()
+
+    DisposableEffect(probeCoordinator) {
+        onDispose { probeCoordinator.dispose() }
+    }
+
     val clipboard = LocalClipboard.current
 
-    fun executeProbe(targetUrl: String) {
-        val trimmed = targetUrl.trim()
-        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
-            isProbing = true
-            probeError = null
-            coroutineScope.launch {
-                val metadata = UrlProbe.probe(trimmed)
-                isProbing = false
-                hasProbed = true
-                if (metadata.isSuccess) {
-                    resolvedUrl = metadata.url
-                    fileNameText = metadata.fileName
-                    detectedSize = metadata.contentLength
-                    detectedMime = metadata.mimeType
-                    acceptsRanges = metadata.acceptsRanges
-                    probeError = null
-                } else {
-                    probeError = metadata.errorMessage
-                    if (fileNameText.isBlank()) {
-                        fileNameText = metadata.fileName
-                    }
-                }
-            }
+    val matchedMetadata = probeState.metadata?.takeIf {
+        probeState.hasProbed && probeState.probedForUrl == urlText.trim()
+    }
+    val resolvedUrl = matchedMetadata?.takeIf { it.isSuccess }?.url
+    val detectedSize = matchedMetadata?.takeIf { it.isSuccess }?.contentLength ?: 0L
+    val detectedMime = matchedMetadata?.takeIf { it.isSuccess }?.mimeType ?: "application/octet-stream"
+    val acceptsRanges = matchedMetadata?.takeIf { it.isSuccess }?.acceptsRanges ?: false
+    val isProbing = probeState.isProbing
+    val probeError = if (probeState.probedForUrl == urlText.trim()) probeState.errorMessage else null
+    val hasProbed = probeState.hasProbed && probeState.probedForUrl == urlText.trim()
+
+    LaunchedEffect(probeState.activeGeneration, probeState.hasProbed, matchedMetadata) {
+        val meta = matchedMetadata ?: return@LaunchedEffect
+        if (meta.isSuccess) {
+            fileNameText = FilenameSanitizer.sanitizeFilename(meta.fileName)
+        } else if (fileNameText.isBlank() && meta.fileName.isNotBlank()) {
+            fileNameText = FilenameSanitizer.sanitizeFilename(meta.fileName)
         }
+    }
+
+    fun executeProbe(targetUrl: String) {
+        probeCoordinator.startProbe(targetUrl)
     }
 
     ModalBottomSheet(
@@ -106,10 +103,7 @@ fun AddDownloadSheet(
                 value = urlText,
                 onValueChange = {
                     urlText = it
-                    resolvedUrl = null
-                    detectedSize = 0L
-                    hasProbed = false
-                    probeError = null
+                    probeCoordinator.onUrlEdited(it)
                 },
                 label = { Text("Download Link (Video or File URL)") },
                 placeholder = { Text("https://example.com/video.mp4") },
@@ -127,6 +121,7 @@ fun AddDownloadSheet(
                                     } else null
                                     if (!clip.isNullOrBlank()) {
                                         urlText = clip
+                                        probeCoordinator.onUrlEdited(clip)
                                         executeProbe(clip)
                                     }
                                 }
@@ -135,7 +130,10 @@ fun AddDownloadSheet(
                             Text("Paste")
                         }
                     } else {
-                        IconButton(onClick = { urlText = ""; hasProbed = false; probeError = null }) {
+                        IconButton(onClick = {
+                            urlText = ""
+                            probeCoordinator.onUrlEdited("")
+                        }) {
                             Text("✕")
                         }
                     }
@@ -303,9 +301,10 @@ fun AddDownloadSheet(
                     onClick = {
                         val finalUrl = resolvedUrl?.takeIf { it.isNotBlank() } ?: urlText.trim()
                         val finalSize = if (detectedSize > 0) detectedSize else 0L
+                        val safeName = FilenameSanitizer.sanitizeFilename(fileNameText)
                         onStartDownload(
                             finalUrl,
-                            fileNameText.trim(),
+                            safeName,
                             finalSize,
                             selectedConcurrency,
                             detectedMime

@@ -679,6 +679,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_jetvee_engine_checksum_method_nativeenginebridge_add_download_with_fd(
     ): Int
+    external fun uniffi_jetvee_engine_checksum_method_nativeenginebridge_checkpoint_download(
+    ): Int
     external fun uniffi_jetvee_engine_checksum_method_nativeenginebridge_get_chunks_snapshot(
     ): Int
     external fun uniffi_jetvee_engine_checksum_method_nativeenginebridge_get_download_snapshot(
@@ -695,7 +697,11 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_jetvee_engine_checksum_method_nativeenginebridge_remove_download(
     ): Int
+    external fun uniffi_jetvee_engine_checksum_method_nativeenginebridge_remove_download_with_policy(
+    ): Int
     external fun uniffi_jetvee_engine_checksum_method_nativeenginebridge_set_concurrency_tier(
+    ): Int
+    external fun uniffi_jetvee_engine_checksum_method_nativeenginebridge_set_resource_limits(
     ): Int
     external fun uniffi_jetvee_engine_checksum_method_nativeenginebridge_start_download(
     ): Int
@@ -731,6 +737,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_jetvee_engine_fn_method_nativeenginebridge_add_download_with_fd(`ptr`: Long,`downloadId`: RustBuffer.ByValue,`url`: RustBuffer.ByValue,`rawFd`: Int,`totalSize`: Long,`headers`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_jetvee_engine_fn_method_nativeenginebridge_checkpoint_download(`ptr`: Long,`downloadId`: RustBuffer.ByValue,`policy`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_jetvee_engine_fn_method_nativeenginebridge_get_chunks_snapshot(`ptr`: Long,`downloadId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_jetvee_engine_fn_method_nativeenginebridge_get_download_snapshot(`ptr`: Long,`downloadId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -747,7 +755,11 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_jetvee_engine_fn_method_nativeenginebridge_remove_download(`ptr`: Long,`downloadId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_jetvee_engine_fn_method_nativeenginebridge_remove_download_with_policy(`ptr`: Long,`downloadId`: RustBuffer.ByValue,`policy`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     external fun uniffi_jetvee_engine_fn_method_nativeenginebridge_set_concurrency_tier(`ptr`: Long,`tier`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_jetvee_engine_fn_method_nativeenginebridge_set_resource_limits(`ptr`: Long,`globalCapacity`: Int,`perDownloadCapacity`: Int,`perHostCapacity`: Int,`maxHedgesPerDownload`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_jetvee_engine_fn_method_nativeenginebridge_start_download(`ptr`: Long,`downloadId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -876,6 +888,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_jetvee_engine_checksum_method_nativeenginebridge_add_download_with_fd() and 0xFFFF) != 33560) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_jetvee_engine_checksum_method_nativeenginebridge_checkpoint_download() and 0xFFFF) != 41783) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_jetvee_engine_checksum_method_nativeenginebridge_get_chunks_snapshot() and 0xFFFF) != 46268) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -897,10 +912,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_jetvee_engine_checksum_method_nativeenginebridge_probe_url() and 0xFFFF) != 29637) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_jetvee_engine_checksum_method_nativeenginebridge_remove_download() and 0xFFFF) != 37499) {
+    if ((lib.uniffi_jetvee_engine_checksum_method_nativeenginebridge_remove_download() and 0xFFFF) != 51614) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_jetvee_engine_checksum_method_nativeenginebridge_remove_download_with_policy() and 0xFFFF) != 36278) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_jetvee_engine_checksum_method_nativeenginebridge_set_concurrency_tier() and 0xFFFF) != 12548) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_jetvee_engine_checksum_method_nativeenginebridge_set_resource_limits() and 0xFFFF) != 12816) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_jetvee_engine_checksum_method_nativeenginebridge_start_download() and 0xFFFF) != 46418) {
@@ -1367,6 +1388,8 @@ public interface NativeEngineBridgeInterface {
     
     fun `addDownloadWithFd`(`downloadId`: kotlin.String, `url`: kotlin.String, `rawFd`: kotlin.Int, `totalSize`: kotlin.ULong, `headers`: List<HeaderEntry>)
     
+    fun `checkpointDownload`(`downloadId`: kotlin.String, `policy`: DurabilityPolicy): CheckpointResult
+    
     fun `getChunksSnapshot`(`downloadId`: kotlin.String): List<ChunkSnapshot>
     
     fun `getDownloadSnapshot`(`downloadId`: kotlin.String): DownloadSnapshot?
@@ -1383,7 +1406,11 @@ public interface NativeEngineBridgeInterface {
     
     fun `removeDownload`(`downloadId`: kotlin.String)
     
+    fun `removeDownloadWithPolicy`(`downloadId`: kotlin.String, `policy`: DurabilityPolicy)
+    
     fun `setConcurrencyTier`(`tier`: kotlin.UInt)
+    
+    fun `setResourceLimits`(`globalCapacity`: kotlin.UInt, `perDownloadCapacity`: kotlin.UInt, `perHostCapacity`: kotlin.UInt, `maxHedgesPerDownload`: kotlin.UInt)
     
     fun `startDownload`(`downloadId`: kotlin.String)
     
@@ -1539,6 +1566,22 @@ open class NativeEngineBridge: Disposable, AutoCloseable, NativeEngineBridgeInte
     
     
 
+    
+    @Throws(DownloadEngineException::class)override fun `checkpointDownload`(`downloadId`: kotlin.String, `policy`: DurabilityPolicy): CheckpointResult {
+            return FfiConverterTypeCheckpointResult.lift(
+    callWithHandle {
+    uniffiRustCallWithError(DownloadEngineException) { _status ->
+    UniffiLib.uniffi_jetvee_engine_fn_method_nativeenginebridge_checkpoint_download(
+        it,
+        
+        FfiConverterString.lower(`downloadId`),
+        FfiConverterTypeDurabilityPolicy.lower(`policy`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `getChunksSnapshot`(`downloadId`: kotlin.String): List<ChunkSnapshot> {
             return FfiConverterSequenceTypeChunkSnapshot.lift(
     callWithHandle {
@@ -1634,14 +1677,30 @@ open class NativeEngineBridge: Disposable, AutoCloseable, NativeEngineBridgeInte
     }
     
 
-    override fun `removeDownload`(`downloadId`: kotlin.String)
+    
+    @Throws(DownloadEngineException::class)override fun `removeDownload`(`downloadId`: kotlin.String)
         = 
     callWithHandle {
-    uniffiRustCall() { _status ->
+    uniffiRustCallWithError(DownloadEngineException) { _status ->
     UniffiLib.uniffi_jetvee_engine_fn_method_nativeenginebridge_remove_download(
         it,
         
         FfiConverterString.lower(`downloadId`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(DownloadEngineException::class)override fun `removeDownloadWithPolicy`(`downloadId`: kotlin.String, `policy`: DurabilityPolicy)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(DownloadEngineException) { _status ->
+    UniffiLib.uniffi_jetvee_engine_fn_method_nativeenginebridge_remove_download_with_policy(
+        it,
+        
+        FfiConverterString.lower(`downloadId`),
+        FfiConverterTypeDurabilityPolicy.lower(`policy`),_status)
 }
     }
     
@@ -1655,6 +1714,22 @@ open class NativeEngineBridge: Disposable, AutoCloseable, NativeEngineBridgeInte
         it,
         
         FfiConverterUInt.lower(`tier`),_status)
+}
+    }
+    
+    
+
+    override fun `setResourceLimits`(`globalCapacity`: kotlin.UInt, `perDownloadCapacity`: kotlin.UInt, `perHostCapacity`: kotlin.UInt, `maxHedgesPerDownload`: kotlin.UInt)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_jetvee_engine_fn_method_nativeenginebridge_set_resource_limits(
+        it,
+        
+        FfiConverterUInt.lower(`globalCapacity`),
+        FfiConverterUInt.lower(`perDownloadCapacity`),
+        FfiConverterUInt.lower(`perHostCapacity`),
+        FfiConverterUInt.lower(`maxHedgesPerDownload`),_status)
 }
     }
     
@@ -1709,6 +1784,64 @@ public object FfiConverterTypeNativeEngineBridge: FfiConverter<NativeEngineBridg
 
     override fun write(value: NativeEngineBridge, buf: ByteBuffer) {
         buf.putLong(lower(value))
+    }
+}
+
+
+
+data class CheckpointResult (
+    var `downloadId`: kotlin.String
+    , 
+    var `networkReceivedBytes`: kotlin.ULong
+    , 
+    var `writerAcceptedBytes`: kotlin.ULong
+    , 
+    var `physicallyWrittenBytes`: kotlin.ULong
+    , 
+    var `durablyCommittedBytes`: kotlin.ULong
+    , 
+    var `chunks`: List<SavedChunkState>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeCheckpointResult: FfiConverterRustBuffer<CheckpointResult> {
+    override fun read(buf: ByteBuffer): CheckpointResult {
+        return CheckpointResult(
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterSequenceTypeSavedChunkState.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: CheckpointResult) = (
+            FfiConverterString.allocationSize(value.`downloadId`) +
+            FfiConverterULong.allocationSize(value.`networkReceivedBytes`) +
+            FfiConverterULong.allocationSize(value.`writerAcceptedBytes`) +
+            FfiConverterULong.allocationSize(value.`physicallyWrittenBytes`) +
+            FfiConverterULong.allocationSize(value.`durablyCommittedBytes`) +
+            FfiConverterSequenceTypeSavedChunkState.allocationSize(value.`chunks`)
+    )
+
+    override fun write(value: CheckpointResult, buf: ByteBuffer) {
+            FfiConverterString.write(value.`downloadId`, buf)
+            FfiConverterULong.write(value.`networkReceivedBytes`, buf)
+            FfiConverterULong.write(value.`writerAcceptedBytes`, buf)
+            FfiConverterULong.write(value.`physicallyWrittenBytes`, buf)
+            FfiConverterULong.write(value.`durablyCommittedBytes`, buf)
+            FfiConverterSequenceTypeSavedChunkState.write(value.`chunks`, buf)
     }
 }
 
@@ -1791,6 +1924,14 @@ data class DownloadSnapshot (
     , 
     var `downloadedBytes`: kotlin.ULong
     , 
+    var `networkReceivedBytes`: kotlin.ULong
+    , 
+    var `writerAcceptedBytes`: kotlin.ULong
+    , 
+    var `physicallyWrittenBytes`: kotlin.ULong
+    , 
+    var `durablyCommittedBytes`: kotlin.ULong
+    , 
     var `speedBps`: kotlin.ULong
     , 
     var `etaSeconds`: kotlin.ULong
@@ -1832,6 +1973,10 @@ public object FfiConverterTypeDownloadSnapshot: FfiConverterRustBuffer<DownloadS
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterUInt.read(buf),
@@ -1848,6 +1993,10 @@ public object FfiConverterTypeDownloadSnapshot: FfiConverterRustBuffer<DownloadS
             FfiConverterString.allocationSize(value.`status`) +
             FfiConverterULong.allocationSize(value.`totalBytes`) +
             FfiConverterULong.allocationSize(value.`downloadedBytes`) +
+            FfiConverterULong.allocationSize(value.`networkReceivedBytes`) +
+            FfiConverterULong.allocationSize(value.`writerAcceptedBytes`) +
+            FfiConverterULong.allocationSize(value.`physicallyWrittenBytes`) +
+            FfiConverterULong.allocationSize(value.`durablyCommittedBytes`) +
             FfiConverterULong.allocationSize(value.`speedBps`) +
             FfiConverterULong.allocationSize(value.`etaSeconds`) +
             FfiConverterUInt.allocationSize(value.`activeWorkers`) +
@@ -1865,6 +2014,10 @@ public object FfiConverterTypeDownloadSnapshot: FfiConverterRustBuffer<DownloadS
             FfiConverterString.write(value.`status`, buf)
             FfiConverterULong.write(value.`totalBytes`, buf)
             FfiConverterULong.write(value.`downloadedBytes`, buf)
+            FfiConverterULong.write(value.`networkReceivedBytes`, buf)
+            FfiConverterULong.write(value.`writerAcceptedBytes`, buf)
+            FfiConverterULong.write(value.`physicallyWrittenBytes`, buf)
+            FfiConverterULong.write(value.`durablyCommittedBytes`, buf)
             FfiConverterULong.write(value.`speedBps`, buf)
             FfiConverterULong.write(value.`etaSeconds`, buf)
             FfiConverterUInt.write(value.`activeWorkers`, buf)
@@ -2387,6 +2540,41 @@ public object FfiConverterTypeDownloadEngineError : FfiConverterRustBuffer<Downl
     }
 
 }
+
+
+
+
+enum class DurabilityPolicy {
+    
+    FLUSH_ONLY,
+    SYNC_DATA,
+    SYNC_ALL;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeDurabilityPolicy: FfiConverterRustBuffer<DurabilityPolicy> {
+    override fun read(buf: ByteBuffer) = try {
+        DurabilityPolicy.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: DurabilityPolicy) = 4UL
+
+    override fun write(value: DurabilityPolicy, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
 
 
 

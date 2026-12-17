@@ -20,7 +20,11 @@ data class DownloadJob(
     val lastModified: String? = null,
     val errorMessage: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
-    val completedAt: Long? = null
+    val completedAt: Long? = null,
+    val networkReceivedBytes: Long = downloadedBytes,
+    val writerAcceptedBytes: Long = 0L,
+    val physicallyWrittenBytes: Long = 0L,
+    val durablyCommittedBytes: Long = 0L,
 )
 
 enum class DownloadStatus {
@@ -30,5 +34,5 @@ enum class DownloadStatus {
     PAUSED,
     COMPLETED,
     FAILED,
-    CANCELLED
+    CANCELLED,
 }

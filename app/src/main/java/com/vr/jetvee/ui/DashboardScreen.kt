@@ -25,6 +25,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.vr.jetvee.data.model.DownloadJob
 import com.vr.jetvee.data.model.DownloadStatus
+import com.vr.jetvee.service.ConnectivityStatus
+import com.vr.jetvee.service.NetworkState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -78,6 +80,8 @@ fun DashboardScreen(
                 .padding(padding)
                 .padding(horizontal = 16.dp, vertical = 8.dp)
         ) {
+            ConnectivityStatusBanner(networkState = state.networkState)
+
             TelemetryDashboardCard(
                 state = state,
                 onTierSelected = { viewModel.setConcurrencyTier(it) },
@@ -322,6 +326,50 @@ fun DeleteConfirmationDialog(
             }
         }
     )
+}
+
+internal fun connectivityBannerMessage(state: NetworkState): String? {
+    return when (state.status) {
+        ConnectivityStatus.ONLINE_VALIDATED -> null
+        ConnectivityStatus.CONNECTED_UNVALIDATED ->
+            "Network connected — validating internet reachability"
+        ConnectivityStatus.CAPTIVE_PORTAL ->
+            "Captive portal detected — sign in to restore downloads"
+        ConnectivityStatus.RESTRICTED ->
+            "Network connectivity restricted — internet access blocked"
+        ConnectivityStatus.OFFLINE ->
+            "Offline — waiting for an active internet network"
+    }
+}
+
+@Composable
+fun ConnectivityStatusBanner(networkState: NetworkState) {
+    val message = connectivityBannerMessage(networkState) ?: return
+    val isError = networkState.status == ConnectivityStatus.OFFLINE
+    val containerColor = if (isError) {
+        MaterialTheme.colorScheme.errorContainer
+    } else {
+        MaterialTheme.colorScheme.tertiaryContainer
+    }
+    val contentColor = if (isError) {
+        MaterialTheme.colorScheme.onErrorContainer
+    } else {
+        MaterialTheme.colorScheme.onTertiaryContainer
+    }
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 10.dp),
+        colors = CardDefaults.cardColors(containerColor = containerColor)
+    ) {
+        Text(
+            text = message,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.Medium,
+            color = contentColor,
+        )
+    }
 }
 
 @Composable

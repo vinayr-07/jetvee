@@ -15,12 +15,23 @@ pub struct EngineSnapshot {
     pub slow_replacements: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum DurabilityPolicy {
+    FlushOnly,
+    SyncData,
+    SyncAll,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct DownloadSnapshot {
     pub download_id: String,
     pub status: String,
     pub total_bytes: u64,
     pub downloaded_bytes: u64,
+    pub network_received_bytes: u64,
+    pub writer_accepted_bytes: u64,
+    pub physically_written_bytes: u64,
+    pub durably_committed_bytes: u64,
     pub speed_bps: u64,
     pub eta_seconds: u64,
     pub active_workers: u32,
@@ -31,6 +42,16 @@ pub struct DownloadSnapshot {
     pub resolved_url: String,
     pub etag: Option<String>,
     pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CheckpointResult {
+    pub download_id: String,
+    pub network_received_bytes: u64,
+    pub writer_accepted_bytes: u64,
+    pub physically_written_bytes: u64,
+    pub durably_committed_bytes: u64,
+    pub chunks: Vec<SavedChunkState>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

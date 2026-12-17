@@ -9,6 +9,7 @@ pub struct BufferPool {
     buffer_size: usize,
     max_memory: usize,
     current_memory: AtomicUsize,
+    active_memory: AtomicUsize,
     shard_cursor: AtomicUsize,
     shards: Vec<Mutex<Vec<Vec<u8>>>>,
     available_notify: Notify,
@@ -18,6 +19,7 @@ pub struct PooledBuffer {
     data: Option<Vec<u8>>,
     pool: Arc<BufferPool>,
     tracked: bool,
+    accounted_size: usize,
 }
 
 impl BufferPool {
@@ -30,6 +32,7 @@ impl BufferPool {
             buffer_size,
             max_memory,
             current_memory: AtomicUsize::new(0),
+            active_memory: AtomicUsize::new(0),
             shard_cursor: AtomicUsize::new(0),
             shards,
             available_notify: Notify::new(),
@@ -47,10 +50,13 @@ impl BufferPool {
             let mut shard = self.shards[idx].lock();
             if let Some(mut buf) = shard.pop() {
                 buf.clear();
+                self.active_memory
+                    .fetch_add(self.buffer_size, Ordering::AcqRel);
                 return Some(PooledBuffer {
                     data: Some(buf),
                     pool: Arc::clone(self),
                     tracked: true,
+                    accounted_size: self.buffer_size,
                 });
             }
         }
@@ -71,11 +77,14 @@ impl BufferPool {
             }
         }
 
+        self.active_memory
+            .fetch_add(self.buffer_size, Ordering::AcqRel);
         let buf = Vec::with_capacity(self.buffer_size);
         Some(PooledBuffer {
             data: Some(buf),
             pool: Arc::clone(self),
             tracked: true,
+            accounted_size: self.buffer_size,
         })
     }
 
@@ -95,28 +104,47 @@ impl BufferPool {
             return buf;
         }
 
+        self.active_memory
+            .fetch_add(self.buffer_size, Ordering::AcqRel);
         let buf = Vec::with_capacity(self.buffer_size);
         PooledBuffer {
             data: Some(buf),
             pool: Arc::clone(self),
             tracked: false,
+            accounted_size: self.buffer_size,
         }
     }
 
-    fn return_buffer(&self, mut buf: Vec<u8>) {
-        if buf.capacity() == self.buffer_size {
-            buf.clear();
-            let idx = self.shard_cursor.fetch_add(1, Ordering::Relaxed) % NUM_POOL_SHARDS;
-            {
-                let mut shard = self.shards[idx].lock();
-                shard.push(buf);
+    fn return_buffer(&self, mut buf: Vec<u8>, tracked: bool, accounted_size: usize) {
+        self.active_memory.fetch_sub(accounted_size, Ordering::AcqRel);
+        if tracked {
+            if buf.capacity() == self.buffer_size {
+                buf.clear();
+                let idx = self.shard_cursor.fetch_add(1, Ordering::Relaxed) % NUM_POOL_SHARDS;
+                {
+                    let mut shard = self.shards[idx].lock();
+                    shard.push(buf);
+                }
+                self.available_notify.notify_one();
+            } else {
+                // Avoid leaking arena quota if buffer reallocated away from pooled size
+                self.current_memory.fetch_sub(accounted_size, Ordering::AcqRel);
+                self.available_notify.notify_one();
             }
-            self.available_notify.notify_one();
         }
     }
 
     pub fn used_bytes(&self) -> usize {
-        self.current_memory.load(Ordering::Relaxed)
+        self.active_memory.load(Ordering::Acquire)
+    }
+
+    pub fn allocated_bytes(&self) -> usize {
+        self.current_memory.load(Ordering::Acquire)
+    }
+
+    pub fn cached_bytes(&self) -> usize {
+        let count: usize = self.shards.iter().map(|s| s.lock().len()).sum();
+        count * self.buffer_size
     }
 
     pub fn capacity_bytes(&self) -> usize {
@@ -166,15 +194,29 @@ impl PooledBuffer {
     }
 
     pub fn take(mut self) -> Vec<u8> {
-        self.data.take().unwrap_or_default()
+        let data = self.data.take().unwrap_or_default();
+        self.pool
+            .active_memory
+            .fetch_sub(self.accounted_size, Ordering::AcqRel);
+        if self.tracked {
+            self.pool
+                .current_memory
+                .fetch_sub(self.accounted_size, Ordering::AcqRel);
+            self.pool.available_notify.notify_one();
+            self.tracked = false;
+        }
+        self.accounted_size = 0;
+        data
     }
 }
 
 impl Drop for PooledBuffer {
     fn drop(&mut self) {
         if let Some(buf) = self.data.take() {
-            if self.tracked {
-                self.pool.return_buffer(buf);
+            if self.accounted_size > 0 {
+                self.pool
+                    .return_buffer(buf, self.tracked, self.accounted_size);
+                self.accounted_size = 0;
             }
         }
     }

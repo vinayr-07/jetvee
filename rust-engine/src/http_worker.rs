@@ -36,6 +36,15 @@ pub struct PersistentConn {
     pub remote_addr: SocketAddr,
     pub allow_h2: bool,
     pub sender: ProtocolSender,
+    conn_abort: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for PersistentConn {
+    fn drop(&mut self) {
+        if let Some(abort) = self.conn_abort.take() {
+            abort.abort();
+        }
+    }
 }
 
 impl PersistentConn {
@@ -70,8 +79,79 @@ pub enum ChunkOutcome {
     },
 }
 
+pub const SAFE_CROSS_ORIGIN_HEADERS: &[&str] = &[
+    "accept",
+    "accept-language",
+    "cache-control",
+    "pragma",
+];
+
+pub fn is_safe_cross_origin_header(name: &str) -> bool {
+    SAFE_CROSS_ORIGIN_HEADERS
+        .iter()
+        .any(|allowed| name.eq_ignore_ascii_case(allowed))
+}
+
+pub fn is_same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.port_or_known_default() == b.port_or_known_default()
+        && a.host().is_some()
+        && a.host() == b.host()
+}
+
+pub fn url_connect_host(url: &Url) -> Option<String> {
+    match url.host()? {
+        url::Host::Domain(d) => Some(d.to_string()),
+        url::Host::Ipv4(ip) => Some(ip.to_string()),
+        url::Host::Ipv6(ip) => Some(ip.to_string()),
+    }
+}
+
+pub fn format_host_header(url: &Url) -> Option<String> {
+    let base = match url.host()? {
+        url::Host::Domain(d) => d.to_string(),
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Ipv6(ip) => format!("[{}]", ip),
+    };
+    Some(match url.port() {
+        Some(p) => format!("{}:{}", base, p),
+        None => base,
+    })
+}
+
+pub fn filter_headers_for_origin<'a>(
+    headers: &'a [(String, String)],
+    same_origin: bool,
+    is_h2: bool,
+) -> Vec<(&'a str, &'a str)> {
+    headers
+        .iter()
+        .filter_map(|(k, v)| {
+            if k.eq_ignore_ascii_case("host")
+                || k.eq_ignore_ascii_case("content-length")
+                || k.eq_ignore_ascii_case("transfer-encoding")
+                || k.eq_ignore_ascii_case("range")
+                || (is_h2
+                    && (k.eq_ignore_ascii_case("connection")
+                        || k.eq_ignore_ascii_case("keep-alive")
+                        || k.eq_ignore_ascii_case("upgrade")
+                        || k.eq_ignore_ascii_case("te")))
+            {
+                return None;
+            }
+            if same_origin || is_safe_cross_origin_header(k) {
+                Some((k.as_str(), v.as_str()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 pub struct TaskSharedSignals<'a> {
     pub download_id: &'a str,
+    pub original_url: &'a str,
+    pub crossed_origin: &'a AtomicBool,
     pub expected_total_size: &'a AtomicU64,
     pub is_active: &'a AtomicBool,
     pub single_stream_active: &'a AtomicBool,
@@ -104,10 +184,15 @@ impl HttpWorker {
     ) -> Result<ChunkOutcome, DownloadEngineError> {
         let mut redirect_count = 0u8;
         let max_redirects = 6u8;
+        let original_url_parsed = Url::parse(signals.original_url)
+            .map_err(|e| DownloadEngineError::InvalidUrl(e.to_string()))?;
         let mut target_url = {
             let s = signals.resolved_url.read();
             Url::parse(&s).map_err(|e| DownloadEngineError::InvalidUrl(e.to_string()))?
         };
+        if !is_same_origin(&original_url_parsed, &target_url) {
+            signals.crossed_origin.store(true, Ordering::Release);
+        }
         let mut retried_stale_socket = false;
 
         loop {
@@ -118,12 +203,12 @@ impl HttpWorker {
                 return Ok(ChunkOutcome::Replaced);
             }
 
-            let host = target_url
-                .host_str()
-                .ok_or_else(|| {
-                    DownloadEngineError::InvalidUrl("Missing hostname in URL".to_string())
-                })?
-                .to_string();
+            let host = url_connect_host(&target_url).ok_or_else(|| {
+                DownloadEngineError::InvalidUrl("Missing hostname in URL".to_string())
+            })?;
+            let host_header = format_host_header(&target_url).ok_or_else(|| {
+                DownloadEngineError::InvalidUrl("Missing hostname in URL".to_string())
+            })?;
             let scheme = target_url.scheme().to_string();
             let is_https = scheme.eq_ignore_ascii_case("https");
             let port =
@@ -191,12 +276,8 @@ impl HttpWorker {
 
             let mut req_builder = Request::builder().method("GET").uri(&path);
             if !is_h2 {
-                let host_header = match target_url.port() {
-                    Some(p) => format!("{}:{}", host, p),
-                    None => host.clone(),
-                };
                 req_builder = req_builder
-                    .header("Host", host_header)
+                    .header("Host", &host_header)
                     .header("Connection", "keep-alive");
             } else {
                 // Hyper HTTP/2 uses full authority URI cleanly
@@ -220,12 +301,10 @@ impl HttpWorker {
                 .header("Accept-Encoding", "identity")
                 .header("User-Agent", DEFAULT_CHROME_UA);
 
-            for (k, v) in headers {
-                if !k.eq_ignore_ascii_case("host")
-                    && !(is_h2 && k.eq_ignore_ascii_case("connection"))
-                {
-                    req_builder = req_builder.header(k.as_str(), v.as_str());
-                }
+            let same_origin = !signals.crossed_origin.load(Ordering::Acquire)
+                && is_same_origin(&original_url_parsed, &target_url);
+            for (k, v) in filter_headers_for_origin(headers, same_origin, is_h2) {
+                req_builder = req_builder.header(k, v);
             }
 
             let req = req_builder
@@ -290,6 +369,18 @@ impl HttpWorker {
                             .join(loc)
                             .map_err(|e| DownloadEngineError::InvalidUrl(e.to_string()))?
                     };
+                    if !next_url.scheme().eq_ignore_ascii_case("http")
+                        && !next_url.scheme().eq_ignore_ascii_case("https")
+                    {
+                        *conn_slot = None;
+                        return Err(DownloadEngineError::InvalidUrl(format!(
+                            "Unsupported redirect scheme: {}",
+                            next_url.scheme()
+                        )));
+                    }
+                    if !is_same_origin(&original_url_parsed, &next_url) {
+                        signals.crossed_origin.store(true, Ordering::Release);
+                    }
                     *signals.resolved_url.write() = next_url.to_string();
                     target_url = next_url;
                     if server_wants_close {
@@ -429,6 +520,7 @@ impl HttpWorker {
                 Self::flush_pending_buf(
                     &self.disk_writer,
                     signals.download_id,
+                    chunk,
                     buf_base_offset,
                     pooled_buf.take(),
                 )
@@ -439,6 +531,7 @@ impl HttpWorker {
                 Self::flush_pending_buf(
                     &self.disk_writer,
                     signals.download_id,
+                    chunk,
                     buf_base_offset,
                     pooled_buf.take(),
                 )
@@ -449,16 +542,16 @@ impl HttpWorker {
             let frame_opt = tokio::select! {
                 biased;
                 _ = &mut pause_notified => {
-                    Self::flush_pending_buf(&self.disk_writer, signals.download_id, buf_base_offset, pooled_buf.take()).await?;
+                    Self::flush_pending_buf(&self.disk_writer, signals.download_id, chunk, buf_base_offset, pooled_buf.take()).await?;
                     return Ok((ChunkOutcome::Paused, is_h2));
                 }
                 _ = &mut cancel_notified => {
-                    Self::flush_pending_buf(&self.disk_writer, signals.download_id, buf_base_offset, pooled_buf.take()).await?;
+                    Self::flush_pending_buf(&self.disk_writer, signals.download_id, chunk, buf_base_offset, pooled_buf.take()).await?;
                     return Ok((ChunkOutcome::Replaced, false));
                 }
                 res = body.frame() => res,
                 _ = &mut idle_sleep => {
-                    Self::flush_pending_buf(&self.disk_writer, signals.download_id, buf_base_offset, pooled_buf.take()).await?;
+                    Self::flush_pending_buf(&self.disk_writer, signals.download_id, chunk, buf_base_offset, pooled_buf.take()).await?;
                     self.dns_cache.report_ip_failure(remote_addr);
                     return Err(DownloadEngineError::NetworkError(
                         "Stream stalled (read timeout)".to_string(),
@@ -471,6 +564,7 @@ impl HttpWorker {
                 Self::flush_pending_buf(
                     &self.disk_writer,
                     signals.download_id,
+                    chunk,
                     buf_base_offset,
                     pooled_buf.take(),
                 )
@@ -487,6 +581,7 @@ impl HttpWorker {
                     Self::flush_pending_buf(
                         &self.disk_writer,
                         signals.download_id,
+                        chunk,
                         buf_base_offset,
                         pooled_buf.take(),
                     )
@@ -506,6 +601,7 @@ impl HttpWorker {
                     Self::flush_pending_buf(
                         &self.disk_writer,
                         signals.download_id,
+                        chunk,
                         buf_base_offset,
                         pooled_buf.take(),
                     )
@@ -529,6 +625,7 @@ impl HttpWorker {
                         Self::flush_pending_buf(
                             &self.disk_writer,
                             signals.download_id,
+                            chunk,
                             buf_base_offset,
                             Some(full_buf),
                         )
@@ -556,6 +653,7 @@ impl HttpWorker {
                     Self::flush_pending_buf(
                         &self.disk_writer,
                         signals.download_id,
+                        chunk,
                         buf_base_offset,
                         pooled_buf.take(),
                     )
@@ -576,11 +674,13 @@ impl HttpWorker {
     async fn flush_pending_buf(
         disk_writer: &DiskWriter,
         download_id: &str,
+        chunk: &RangeChunk,
         base_offset: u64,
         buf_opt: Option<PooledBuffer>,
     ) -> Result<(), DownloadEngineError> {
         if let Some(buf) = buf_opt {
-            if !buf.is_empty() {
+            let len = buf.len() as u64;
+            if len > 0 {
                 disk_writer
                     .submit_write_payload(
                         download_id.to_string(),
@@ -589,6 +689,7 @@ impl HttpWorker {
                     )
                     .await
                     .map_err(DownloadEngineError::IoError)?;
+                chunk.record_writer_accepted(base_offset, len);
             }
         }
         Ok(())
@@ -656,7 +757,7 @@ impl HttpWorker {
                             status: 0,
                             details: format!("HTTP/2 handshake failed: {}", e),
                         })?;
-                tokio::spawn(async move {
+                let conn_task = tokio::spawn(async move {
                     if let Err(err) = conn.await {
                         log::debug!("HTTP/2 connection closed: {:?}", err);
                     }
@@ -668,6 +769,7 @@ impl HttpWorker {
                     remote_addr,
                     allow_h2,
                     sender: ProtocolSender::Http2(sender),
+                    conn_abort: Some(conn_task.abort_handle()),
                 });
             }
 
@@ -681,7 +783,7 @@ impl HttpWorker {
                         status: 0,
                         details: format!("HTTP/1.1 handshake failed: {}", e),
                     })?;
-            tokio::spawn(async move {
+            let conn_task = tokio::spawn(async move {
                 if let Err(err) = conn.await {
                     log::debug!("HTTP/1.1 TLS connection closed: {:?}", err);
                 }
@@ -693,6 +795,7 @@ impl HttpWorker {
                 remote_addr,
                 allow_h2,
                 sender: ProtocolSender::Http1(sender),
+                conn_abort: Some(conn_task.abort_handle()),
             })
         } else {
             let io = hyper_util::rt::TokioIo::new(tcp_stream);
@@ -706,7 +809,7 @@ impl HttpWorker {
                         status: 0,
                         details: format!("HTTP/1.1 handshake failed: {}", e),
                     })?;
-            tokio::spawn(async move {
+            let conn_task = tokio::spawn(async move {
                 if let Err(err) = conn.await {
                     log::debug!("HTTP/1.1 connection closed: {:?}", err);
                 }
@@ -718,6 +821,7 @@ impl HttpWorker {
                 remote_addr,
                 allow_h2,
                 sender: ProtocolSender::Http1(sender),
+                conn_abort: Some(conn_task.abort_handle()),
             })
         }
     }
@@ -860,7 +964,9 @@ impl HttpWorker {
     pub async fn execute_tail_hedge(
         &self,
         download_id: &str,
+        original_url_str: &str,
         url_str: &str,
+        crossed_origin: &AtomicBool,
         chunk: Arc<RangeChunk>,
         expected_gen: u64,
         tail_start: u64,
@@ -872,12 +978,14 @@ impl HttpWorker {
         if !is_active.load(Ordering::Acquire) {
             return Ok(false);
         }
+        let original_url = Url::parse(original_url_str)
+            .map_err(|e| DownloadEngineError::InvalidUrl(e.to_string()))?;
         let url =
             Url::parse(url_str).map_err(|e| DownloadEngineError::InvalidUrl(e.to_string()))?;
-        let host = url
-            .host_str()
-            .ok_or_else(|| DownloadEngineError::InvalidUrl("Missing host".to_string()))?
-            .to_string();
+        let host = url_connect_host(&url)
+            .ok_or_else(|| DownloadEngineError::InvalidUrl("Missing host".to_string()))?;
+        let host_header = format_host_header(&url)
+            .ok_or_else(|| DownloadEngineError::InvalidUrl("Missing host".to_string()))?;
         let scheme = url.scheme().to_string();
         let port = url
             .port_or_known_default()
@@ -901,15 +1009,15 @@ impl HttpWorker {
         let mut req_builder = Request::builder()
             .method("GET")
             .uri(&path)
-            .header("Host", &host)
+            .header("Host", &host_header)
             .header("Range", format!("bytes={}-{}", tail_start, tail_end))
             .header("Accept-Encoding", "identity")
             .header("User-Agent", DEFAULT_CHROME_UA);
 
-        for (k, v) in headers {
-            if !k.eq_ignore_ascii_case("host") {
-                req_builder = req_builder.header(k.as_str(), v.as_str());
-            }
+        let same_origin =
+            !crossed_origin.load(Ordering::Acquire) && is_same_origin(&original_url, &url);
+        for (k, v) in filter_headers_for_origin(headers, same_origin, false) {
+            req_builder = req_builder.header(k, v);
         }
 
         let req = req_builder
@@ -1008,6 +1116,7 @@ impl HttpWorker {
         };
 
         if let Some((offset, payload)) = commit_slice_opt {
+            let payload_len = payload.len() as u64;
             self.disk_writer
                 .submit_write_payload(
                     download_id.to_string(),
@@ -1016,6 +1125,7 @@ impl HttpWorker {
                 )
                 .await
                 .map_err(DownloadEngineError::IoError)?;
+            chunk.record_writer_accepted(offset, payload_len);
             Ok(true)
         } else {
             Ok(false)
@@ -1055,14 +1165,19 @@ impl HttpWorker {
             }
         };
 
+        let original_url = current_url.clone();
+        let mut crossed_origin = false;
         let mut redirect_count = 0u8;
         let max_redirects = 6u8;
         let mut use_get_range = false;
 
         loop {
-            let host = match current_url.host_str() {
-                Some(h) => h.to_string(),
-                None => {
+            let (host, host_header) = match (
+                url_connect_host(&current_url),
+                format_host_header(&current_url),
+            ) {
+                (Some(h), Some(hh)) => (h, hh),
+                _ => {
                     return (
                         ProbeResult {
                             resolved_url: current_url.to_string(),
@@ -1147,16 +1262,15 @@ impl HttpWorker {
             let mut builder = Request::builder()
                 .method(method)
                 .uri(&path)
-                .header("Host", &host)
+                .header("Host", &host_header)
                 .header("Accept-Encoding", "identity")
                 .header("User-Agent", DEFAULT_CHROME_UA);
             if use_get_range {
                 builder = builder.header("Range", "bytes=0-0");
             }
-            for (k, v) in headers {
-                if !k.eq_ignore_ascii_case("host") {
-                    builder = builder.header(k.as_str(), v.as_str());
-                }
+            let same_origin = !crossed_origin && is_same_origin(&original_url, &current_url);
+            for (k, v) in filter_headers_for_origin(headers, same_origin, false) {
+                builder = builder.header(k, v);
             }
 
             let req = match builder.body(Empty::<Bytes>::new()) {
@@ -1232,6 +1346,29 @@ impl HttpWorker {
                         );
                     }
                     if let Ok(next) = current_url.join(loc) {
+                        if !next.scheme().eq_ignore_ascii_case("http")
+                            && !next.scheme().eq_ignore_ascii_case("https")
+                        {
+                            return (
+                                ProbeResult {
+                                    resolved_url: next.to_string(),
+                                    content_length: -1,
+                                    file_name: "download".to_string(),
+                                    mime_type: "application/octet-stream".to_string(),
+                                    accepts_ranges: false,
+                                    etag: None,
+                                    last_modified: None,
+                                    error_message: Some(format!(
+                                        "Unsupported redirect scheme: {}",
+                                        next.scheme()
+                                    )),
+                                },
+                                None,
+                            );
+                        }
+                        if !is_same_origin(&original_url, &next) {
+                            crossed_origin = true;
+                        }
                         current_url = next;
                         continue;
                     }
@@ -1512,5 +1649,68 @@ mod content_range_tests {
         assert!(validate_range_eof(199, 199).is_err());
         assert!(validate_range_eof(200, 199).is_ok());
         assert!(validate_range_eof(200, u64::MAX).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod redirect_security_tests {
+    use super::{filter_headers_for_origin, format_host_header, is_same_origin, url_connect_host};
+    use url::Url;
+
+    #[test]
+    fn origin_comparison_handles_scheme_host_and_port() {
+        let a = Url::parse("https://cdn.example.com/file.bin").unwrap();
+        let b_same = Url::parse("HTTPS://CDN.EXAMPLE.COM:443/other/path?x=1").unwrap();
+        let b_diff_host = Url::parse("https://evil.example.net/file.bin").unwrap();
+        let b_diff_port = Url::parse("https://cdn.example.com:8443/file.bin").unwrap();
+        let b_http = Url::parse("http://cdn.example.com/file.bin").unwrap();
+        let http_orig = Url::parse("http://cdn.example.com/file.bin").unwrap();
+        let http_to_https = Url::parse("https://cdn.example.com/file.bin").unwrap();
+
+        assert!(is_same_origin(&a, &b_same));
+        assert!(!is_same_origin(&a, &b_diff_host));
+        assert!(!is_same_origin(&a, &b_diff_port));
+        assert!(!is_same_origin(&a, &b_http));
+        assert!(!is_same_origin(&http_orig, &http_to_https));
+    }
+
+    #[test]
+    fn host_header_formats_ipv6_and_ports_cleanly() {
+        let domain_default = Url::parse("https://example.com:443/x").unwrap();
+        let domain_port = Url::parse("https://example.com:8443/x").unwrap();
+        let ipv4_port = Url::parse("http://127.0.0.1:8080/x").unwrap();
+        let ipv6_default = Url::parse("http://[::1]/x").unwrap();
+        let ipv6_port = Url::parse("https://[2001:db8::1]:8443/x").unwrap();
+
+        assert_eq!(format_host_header(&domain_default).as_deref(), Some("example.com"));
+        assert_eq!(format_host_header(&domain_port).as_deref(), Some("example.com:8443"));
+        assert_eq!(format_host_header(&ipv4_port).as_deref(), Some("127.0.0.1:8080"));
+        assert_eq!(format_host_header(&ipv6_default).as_deref(), Some("[::1]"));
+        assert_eq!(format_host_header(&ipv6_port).as_deref(), Some("[2001:db8::1]:8443"));
+        assert_eq!(url_connect_host(&ipv6_port).as_deref(), Some("2001:db8::1"));
+    }
+
+    #[test]
+    fn strips_all_non_allowlisted_headers_cross_origin() {
+        let supplied = vec![
+            ("Authorization".to_string(), "Bearer secret".to_string()),
+            ("Cookie".to_string(), "sid=xyz".to_string()),
+            ("X-Api-Key".to_string(), "key-123".to_string()),
+            ("X-Custom-Token".to_string(), "tok".to_string()),
+            ("Accept-Language".to_string(), "en-US".to_string()),
+            ("Cache-Control".to_string(), "no-cache".to_string()),
+        ];
+
+        let same = filter_headers_for_origin(&supplied, true, false);
+        assert_eq!(same.len(), 6);
+
+        let cross = filter_headers_for_origin(&supplied, false, false);
+        assert_eq!(cross.len(), 2);
+        assert!(cross.iter().any(|(k, _)| k.eq_ignore_ascii_case("Accept-Language")));
+        assert!(cross.iter().any(|(k, _)| k.eq_ignore_ascii_case("Cache-Control")));
+        assert!(!cross.iter().any(|(k, _)| k.eq_ignore_ascii_case("Authorization")));
+        assert!(!cross.iter().any(|(k, _)| k.eq_ignore_ascii_case("Cookie")));
+        assert!(!cross.iter().any(|(k, _)| k.eq_ignore_ascii_case("X-Api-Key")));
+        assert!(!cross.iter().any(|(k, _)| k.eq_ignore_ascii_case("X-Custom-Token")));
     }
 }

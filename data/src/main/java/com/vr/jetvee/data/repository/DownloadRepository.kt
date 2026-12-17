@@ -2,6 +2,7 @@ package com.vr.jetvee.data.repository
 
 import android.content.Context
 import com.vr.jetvee.data.local.DownloadDatabaseHelper
+import com.vr.jetvee.data.local.DownloadPersistence
 import com.vr.jetvee.data.model.Chunk
 import com.vr.jetvee.data.model.DownloadJob
 import com.vr.jetvee.data.model.DownloadStatus
@@ -10,11 +11,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.ConcurrentHashMap
 
-class DownloadRepository(
-    context: Context? = null,
-    loadImmediately: Boolean = true
+class DownloadRepository internal constructor(
+    private val db: DownloadPersistence?,
+    loadImmediately: Boolean = true,
 ) {
-    private val db: DownloadDatabaseHelper? = context?.let { DownloadDatabaseHelper(it) }
+    constructor(
+        context: Context? = null,
+        loadImmediately: Boolean = true,
+    ) : this(context?.let { DownloadDatabaseHelper(it) }, loadImmediately)
+
     private val jobsMap = ConcurrentHashMap<String, DownloadJob>()
 
     private val _downloads = MutableStateFlow<List<DownloadJob>>(emptyList())
@@ -63,7 +68,11 @@ class DownloadRepository(
         clearStagingPath: Boolean = false,
         errorMessage: String? = null,
         status: DownloadStatus? = null,
-        persistToDb: Boolean = false
+        networkReceivedBytes: Long? = null,
+        writerAcceptedBytes: Long? = null,
+        physicallyWrittenBytes: Long? = null,
+        durablyCommittedBytes: Long? = null,
+        persistToDb: Boolean = false,
     ) {
         jobsMap[id]?.let { current ->
             val updated = current.copy(
@@ -84,16 +93,63 @@ class DownloadRepository(
                     System.currentTimeMillis()
                 } else {
                     current.completedAt
-                }
+                },
+                networkReceivedBytes = networkReceivedBytes ?: downloadedBytes,
+                writerAcceptedBytes = writerAcceptedBytes ?: current.writerAcceptedBytes,
+                physicallyWrittenBytes = physicallyWrittenBytes ?: current.physicallyWrittenBytes,
+                durablyCommittedBytes = durablyCommittedBytes?.coerceAtLeast(current.durablyCommittedBytes)
+                    ?: current.durablyCommittedBytes,
             )
             jobsMap[id] = updated
             _downloads.value = jobsMap.values.toList().sortedByDescending { it.createdAt }
-            if (persistToDb || status == DownloadStatus.COMPLETED || status == DownloadStatus.PAUSED || status == DownloadStatus.FAILED) {
+            // Telemetry refreshes do NOT write SQLite unless explicitly requested or on lifecycle transitions.
+            if (persistToDb ||
+                status == DownloadStatus.COMPLETED ||
+                status == DownloadStatus.PAUSED ||
+                status == DownloadStatus.FAILED
+            ) {
                 try {
                     db?.upsertDownload(updated)
                 } catch (_: Throwable) {}
             }
         }
+    }
+
+    /**
+     * Transactionally persists only durably committed checkpoint bytes and chunk ranges to SQLite.
+     */
+    fun commitDurableCheckpoint(
+        downloadId: String,
+        durablyCommittedBytes: Long,
+        totalBytes: Long,
+        resolvedUrl: String,
+        etag: String?,
+        chunks: List<Chunk>,
+    ) {
+        val current = jobsMap[downloadId]
+        val clampedDurable = durablyCommittedBytes.coerceAtLeast(0L)
+        if (current != null) {
+            val updated = current.copy(
+                totalBytes = if (totalBytes > 0L) totalBytes else current.totalBytes,
+                resolvedUrl = resolvedUrl.ifBlank { current.resolvedUrl },
+                etag = etag ?: current.etag,
+                durablyCommittedBytes = maxOf(current.durablyCommittedBytes, clampedDurable),
+                physicallyWrittenBytes = maxOf(current.physicallyWrittenBytes, clampedDurable),
+                writerAcceptedBytes = maxOf(current.writerAcceptedBytes, clampedDurable),
+            )
+            jobsMap[downloadId] = updated
+            _downloads.value = jobsMap.values.toList().sortedByDescending { it.createdAt }
+        }
+        try {
+            db?.saveDownloadCheckpoint(
+                downloadId = downloadId,
+                durablyCommittedBytes = clampedDurable,
+                totalBytes = totalBytes,
+                resolvedUrl = resolvedUrl,
+                etag = etag,
+                chunks = chunks,
+            )
+        } catch (_: Throwable) {}
     }
 
     fun saveChunksSnapshot(downloadId: String, chunks: List<Chunk>) {

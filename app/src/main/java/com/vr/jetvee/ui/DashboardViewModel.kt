@@ -5,6 +5,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.vr.jetvee.data.model.DownloadJob
 import com.vr.jetvee.service.AppDownloadCoordinator
+import com.vr.jetvee.service.ConnectivityStatus
+import com.vr.jetvee.service.NetworkState
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -16,12 +18,18 @@ data class DashboardUiState(
     val optimalWorkerCount: Int = 8,
     val configuredConcurrencyTier: Int = 32,
     val bufferPoolUsedMb: Double = 0.0,
-    val bufferPoolCapacityMb: Double = 384.0,
+    val bufferPoolCapacityMb: Double = 256.0,
     val activeDownloadsCount: Int = 0,
     val protocolMode: String = "HTTP/1.1 Keep-Alive",
     val hedgesTriggered: Int = 0,
     val slowReplacements: Int = 0,
     val isNetworkAvailable: Boolean = true,
+    val networkState: NetworkState = NetworkState(
+        status = ConnectivityStatus.ONLINE_VALIDATED,
+        hasNetwork = true,
+        hasInternetCapability = true,
+        isValidated = true,
+    ),
     val useFuseBypassStaging: Boolean = true,
     val engineVersion: String = "Initializing...",
     val downloads: List<DownloadJob> = emptyList()
@@ -46,6 +54,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             hedgesTriggered = engine.hedgesTriggered,
             slowReplacements = engine.slowReplacements,
             isNetworkAvailable = engine.isNetworkAvailable,
+            networkState = engine.networkState,
             useFuseBypassStaging = engine.useFuseBypassStaging,
             engineVersion = engine.engineVersion,
             downloads = downloads

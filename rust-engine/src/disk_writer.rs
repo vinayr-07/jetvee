@@ -1,4 +1,5 @@
 use crate::buffer_pool::PooledBuffer;
+use crate::telemetry::DurabilityPolicy;
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::fs::File;
@@ -43,6 +44,9 @@ pub enum DiskCommand {
 struct RegisteredFile {
     file: Arc<File>,
     last_error: Arc<Mutex<Option<String>>>,
+    accepted_bytes: Arc<AtomicU64>,
+    physically_written_bytes: Arc<AtomicU64>,
+    durably_committed_bytes: Arc<AtomicU64>,
 }
 
 pub struct DiskWriter {
@@ -86,21 +90,65 @@ impl DiskWriter {
     }
 
     pub fn register_file(&self, download_id: String, file: Arc<File>) {
+        self.register_file_with_initial_bytes(download_id, file, 0);
+    }
+
+    pub fn register_file_with_initial_bytes(
+        &self,
+        download_id: String,
+        file: Arc<File>,
+        initial_durable_bytes: u64,
+    ) {
         let mut map = self.files.write();
         map.insert(
             download_id,
             RegisteredFile {
                 file,
                 last_error: Arc::new(Mutex::new(None)),
+                accepted_bytes: Arc::new(AtomicU64::new(initial_durable_bytes)),
+                physically_written_bytes: Arc::new(AtomicU64::new(initial_durable_bytes)),
+                durably_committed_bytes: Arc::new(AtomicU64::new(initial_durable_bytes)),
             },
         );
     }
 
     pub fn unregister_file(&self, download_id: &str) {
-        let mut map = self.files.write();
-        if let Some(reg) = map.remove(download_id) {
+        let removed = {
+            let mut map = self.files.write();
+            map.remove(download_id)
+        };
+        if let Some(reg) = removed {
             let _ = reg.file.sync_all();
         }
+    }
+
+    pub fn unregister_file_only(&self, download_id: &str) {
+        let mut map = self.files.write();
+        map.remove(download_id);
+    }
+
+    pub fn is_registered(&self, download_id: &str) -> bool {
+        self.files.read().contains_key(download_id)
+    }
+
+    pub fn set_durably_committed(&self, download_id: &str, durable: u64) {
+        if let Some(reg) = self.files.read().get(download_id) {
+            reg.durably_committed_bytes.store(durable, Ordering::Release);
+        }
+    }
+
+    pub fn byte_stages(&self, download_id: &str) -> (u64, u64, u64) {
+        self.files
+            .read()
+            .get(download_id)
+            .map(|r| {
+                (
+                    r.accepted_bytes.load(Ordering::Acquire),
+                    r.physically_written_bytes.load(Ordering::Acquire),
+                    r.durably_committed_bytes.load(Ordering::Acquire),
+                )
+            })
+            .unwrap_or((0, 0, 0))
     }
 
     pub fn clear_error(&self, download_id: &str) {
@@ -133,26 +181,54 @@ impl DiskWriter {
         offset: u64,
         payload: WritePayload,
     ) -> Result<(), String> {
-        if payload.len() == 0 {
+        let payload_len = payload.len() as u64;
+        if payload_len == 0 {
             return Ok(());
         }
         if let Some(err) = self.get_last_error(&download_id) {
             return Err(err);
         }
+        if !self.is_registered(&download_id) {
+            return Err(format!("Download file not registered: {}", download_id));
+        }
+
         let idx = Self::shard_index(&download_id, offset);
-        self.shards[idx]
-            .send(DiskCommand::Write {
-                download_id,
-                offset,
-                payload,
-            })
+        let permit = self.shards[idx]
+            .reserve()
             .await
-            .map_err(|_| "Disk writer shard closed".to_string())
+            .map_err(|_| "Disk writer shard closed".to_string())?;
+
+        {
+            let map = self.files.read();
+            let reg = map
+                .get(&download_id)
+                .ok_or_else(|| format!("Download file unregistered: {}", download_id))?;
+            if let Some(err) = reg.last_error.lock().clone() {
+                return Err(err);
+            }
+            reg.accepted_bytes.fetch_add(payload_len, Ordering::SeqCst);
+        }
+
+        permit.send(DiskCommand::Write {
+            download_id,
+            offset,
+            payload,
+        });
+        Ok(())
     }
 
     /// Sends a flush barrier to all shards and waits until every previously submitted write
-    /// for `download_id` has been written to the OS file descriptor.
+    /// for `download_id` has been written to the OS file descriptor, synchronizing according to `policy`.
     pub async fn flush_download(&self, download_id: &str) -> Result<(), String> {
+        self.flush_download_with_policy(download_id, DurabilityPolicy::SyncData)
+            .await
+    }
+
+    pub async fn flush_download_with_policy(
+        &self,
+        download_id: &str,
+        policy: DurabilityPolicy,
+    ) -> Result<(), String> {
         let mut receivers = Vec::with_capacity(NUM_SHARDS);
         for shard in &self.shards {
             let (tx, rx) = oneshot::channel();
@@ -175,16 +251,22 @@ impl DiskWriter {
             return Err(err);
         }
 
-        let file_opt = self
-            .files
-            .read()
-            .get(download_id)
-            .map(|r| Arc::clone(&r.file));
-        if let Some(file) = file_opt {
-            tokio::task::spawn_blocking(move || file.sync_data())
+        if policy != DurabilityPolicy::FlushOnly {
+            let file_opt = self
+                .files
+                .read()
+                .get(download_id)
+                .map(|r| Arc::clone(&r.file));
+            if let Some(file) = file_opt {
+                tokio::task::spawn_blocking(move || match policy {
+                    DurabilityPolicy::FlushOnly => Ok(()),
+                    DurabilityPolicy::SyncData => file.sync_data(),
+                    DurabilityPolicy::SyncAll => file.sync_all(),
+                })
                 .await
                 .map_err(|e| format!("Disk sync task failed: {}", e))?
                 .map_err(|e| format!("Disk sync failed: {}", e))?;
+            }
         }
         Ok(())
     }
@@ -265,7 +347,8 @@ impl DiskWriter {
 
         let mut i = 0;
         let mut cached_dl_id: Option<String> = None;
-        let mut cached_entry: Option<(Arc<File>, Arc<Mutex<Option<String>>>)> = None;
+        let mut cached_entry: Option<(Arc<File>, Arc<Mutex<Option<String>>>, Arc<AtomicU64>)> =
+            None;
 
         while i < writes.len() {
             let dl_id = &writes[i].0;
@@ -281,12 +364,16 @@ impl DiskWriter {
             if cached_dl_id.as_deref() != Some(dl_id.as_str()) {
                 cached_dl_id = Some(dl_id.clone());
                 let map = files.read();
-                cached_entry = map
-                    .get(dl_id)
-                    .map(|r| (Arc::clone(&r.file), Arc::clone(&r.last_error)));
+                cached_entry = map.get(dl_id).map(|r| {
+                    (
+                        Arc::clone(&r.file),
+                        Arc::clone(&r.last_error),
+                        Arc::clone(&r.physically_written_bytes),
+                    )
+                });
             }
 
-            if let Some((ref file, ref err_slot)) = cached_entry {
+            if let Some((ref file, ref err_slot, ref file_physical)) = cached_entry {
                 let batch_len = (end_offset - base_offset) as usize;
                 let write_res = if j - i == 1 {
                     Self::write_at_pos(file, base_offset, writes[i].2.as_slice())
@@ -301,6 +388,7 @@ impl DiskWriter {
 
                 match write_res {
                     Ok(()) => {
+                        file_physical.fetch_add(batch_len as u64, Ordering::Release);
                         total_written.fetch_add(batch_len as u64, Ordering::Relaxed);
                     }
                     Err(e) => {

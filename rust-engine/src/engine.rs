@@ -6,31 +6,43 @@ use crate::os_dns_cache::OsDnsCache;
 use crate::range_manager::RangeManager;
 use crate::scheduler::{AdaptiveConcurrencyController, Scheduler};
 use crate::telemetry::{
-    ChunkSnapshot, DownloadSnapshot, EngineSnapshot, EwmaSpeedEstimator, ProbeResult,
-    SavedChunkState,
+    CheckpointResult, ChunkSnapshot, DownloadSnapshot, DurabilityPolicy, EngineSnapshot,
+    EwmaSpeedEstimator, ProbeResult, SavedChunkState,
 };
 use crate::tls_config::TlsManager;
-use crate::worker_pool::{ConcurrencyTier, WorkerPoolManager};
+use crate::worker_pool::{
+    normalize_host_key, ConcurrencyTier, GlobalResourceController, PermitAcquireError,
+    ResourceLimits, ResourcePermit, WorkerPoolManager,
+};
 
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use std::collections::HashSet;
 use std::fs::File;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use url::Url;
+
+pub const STATE_IDLE: u8 = 0;
+pub const STATE_RUNNING: u8 = 1;
+pub const STATE_PAUSING: u8 = 2;
+pub const STATE_COMPLETED: u8 = 3;
+pub const STATE_CANCELLING: u8 = 4;
+pub const STATE_CANCELLED: u8 = 5;
 
 pub struct DownloadTask {
     pub id: String,
     pub original_url: String,
     pub resolved_url: RwLock<String>,
+    pub crossed_origin: AtomicBool,
     pub expected_etag: RwLock<Option<String>>,
     pub headers: Vec<(String, String)>,
     pub file: Arc<File>,
     pub range_manager: Arc<RangeManager>,
     pub speed_estimator: RwLock<EwmaSpeedEstimator>,
+    pub lifecycle_state: AtomicU8,
     pub is_active: AtomicBool,
     pub single_stream_active: AtomicBool,
     pub is_completed: AtomicBool,
@@ -43,8 +55,25 @@ pub struct DownloadTask {
     pub current_optimal_workers: AtomicU32,
     pub active_task_workers: AtomicU32,
     pub active_hedge_workers: AtomicU32,
+    pub supervisor_active: AtomicBool,
     pub pause_notify: Arc<Notify>,
+    pub worker_exit_notify: Arc<Notify>,
+    pub supervisor_exit_notify: Arc<Notify>,
+    pub lifecycle_mutex: AsyncMutex<()>,
+    pub checkpoint_mutex: AsyncMutex<()>,
     pub start_instant: Instant,
+}
+
+impl DownloadTask {
+    pub fn is_cancelling_or_cancelled(&self) -> bool {
+        let s = self.lifecycle_state.load(Ordering::Acquire);
+        s == STATE_CANCELLING || s == STATE_CANCELLED
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.lifecycle_state.load(Ordering::Acquire) == STATE_RUNNING
+            && self.is_active.load(Ordering::Acquire)
+    }
 }
 
 struct WorkerDropGuard {
@@ -55,9 +84,14 @@ struct WorkerDropGuard {
 impl Drop for WorkerDropGuard {
     fn drop(&mut self) {
         self.pool.decrement_worker();
-        self.task_workers
+        if self
+            .task_workers
             .active_task_workers
-            .fetch_sub(1, Ordering::Relaxed);
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            self.task_workers.worker_exit_notify.notify_waiters();
+        }
     }
 }
 
@@ -65,7 +99,24 @@ struct HedgeDropGuard(Arc<DownloadTask>);
 
 impl Drop for HedgeDropGuard {
     fn drop(&mut self) {
-        self.0.active_hedge_workers.fetch_sub(1, Ordering::AcqRel);
+        if self.0.active_hedge_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.worker_exit_notify.notify_waiters();
+        }
+    }
+}
+
+struct SupervisorDropGuard {
+    task: Arc<DownloadTask>,
+    controller: Arc<GlobalResourceController>,
+}
+
+impl Drop for SupervisorDropGuard {
+    fn drop(&mut self) {
+        self.controller.unregister_download(&self.task.id);
+        self.task
+            .supervisor_active
+            .store(false, Ordering::Release);
+        self.task.supervisor_exit_notify.notify_waiters();
     }
 }
 
@@ -106,11 +157,17 @@ impl NativeDownloadEngine {
     }
 
     pub fn new(concurrency_tier: u32, max_memory_mb: usize) -> Arc<Self> {
+        let tier = ConcurrencyTier::from_u32(concurrency_tier);
+        Self::new_with_limits(ResourceLimits::for_tier(tier.as_u32()), max_memory_mb)
+    }
+
+    pub fn new_with_limits(limits: ResourceLimits, max_memory_mb: usize) -> Arc<Self> {
         Self::ensure_max_fd_limit();
         let (writer, handles) = DiskWriter::new(4096);
+        let tier_u32 = limits.global_capacity.max(1);
         // 512 KiB coalescing buffers (256 KiB at >= 256 tiers) minimize DiskWriter pwrite
         // syscalls and flash write amplification while leaving generous headroom at 256 MiB.
-        let buffer_size = if concurrency_tier <= 128 {
+        let buffer_size = if tier_u32 <= 128 {
             512 * 1024
         } else {
             256 * 1024
@@ -122,10 +179,21 @@ impl NativeDownloadEngine {
             tls_manager: TlsManager::new(),
             buffer_pool: BufferPool::new(buffer_size, max_memory),
             disk_writer: writer,
-            worker_pool: WorkerPoolManager::new(ConcurrencyTier::from_u32(concurrency_tier)),
+            worker_pool: WorkerPoolManager::with_limits(
+                ConcurrencyTier::from_u32(tier_u32),
+                limits,
+            ),
             downloads: DashMap::new(),
             _writer_handles: handles,
         })
+    }
+
+    pub fn resource_controller(&self) -> &Arc<GlobalResourceController> {
+        self.worker_pool.controller()
+    }
+
+    pub fn set_resource_limits(&self, limits: ResourceLimits) {
+        self.worker_pool.set_limits(limits);
     }
 
     pub async fn probe_url(&self, url: &str, headers: Vec<(String, String)>) -> ProbeResult {
@@ -185,14 +253,26 @@ impl NativeDownloadEngine {
     ) -> Result<(), DownloadEngineError> {
         let url =
             Url::parse(&url_str).map_err(|e| DownloadEngineError::InvalidUrl(e.to_string()))?;
+        if !url.scheme().eq_ignore_ascii_case("http")
+            && !url.scheme().eq_ignore_ascii_case("https")
+        {
+            return Err(DownloadEngineError::InvalidUrl(format!(
+                "Unsupported URL scheme: {}",
+                url.scheme()
+            )));
+        }
+        if self.downloads.contains_key(&download_id) {
+            return Err(DownloadEngineError::InvalidState(format!(
+                "Download already registered: {}",
+                download_id
+            )));
+        }
+
         let file_arc = Arc::new(file);
 
         // Pre-allocate destination file best-effort when total size is known
         DiskWriter::preallocate(&file_arc, total_size)
             .map_err(|e| DownloadEngineError::IoError(e.to_string()))?;
-
-        self.disk_writer
-            .register_file(download_id.clone(), Arc::clone(&file_arc));
 
         let tier = self.worker_pool.current_tier();
         let nominal_chunk_size = match tier {
@@ -215,6 +295,13 @@ impl NativeDownloadEngine {
             )),
         };
 
+        let initial_durable = range_mgr.durable_bytes_total();
+        self.disk_writer.register_file_with_initial_bytes(
+            download_id.clone(),
+            Arc::clone(&file_arc),
+            initial_durable,
+        );
+
         let initial_progress = range_mgr.progress_bytes();
         let mut estimator = EwmaSpeedEstimator::new(0.25);
         estimator.seed_bytes(initial_progress);
@@ -224,11 +311,17 @@ impl NativeDownloadEngine {
             id: download_id.clone(),
             original_url: url_str.clone(),
             resolved_url: RwLock::new(url.to_string()),
+            crossed_origin: AtomicBool::new(false),
             expected_etag: RwLock::new(etag),
             headers,
             file: file_arc,
             range_manager: range_mgr,
             speed_estimator: RwLock::new(estimator),
+            lifecycle_state: AtomicU8::new(if already_done {
+                STATE_COMPLETED
+            } else {
+                STATE_IDLE
+            }),
             is_active: AtomicBool::new(false),
             single_stream_active: AtomicBool::new(false),
             is_completed: AtomicBool::new(already_done),
@@ -241,7 +334,12 @@ impl NativeDownloadEngine {
             current_optimal_workers: AtomicU32::new(tier.min(8)),
             active_task_workers: AtomicU32::new(0),
             active_hedge_workers: AtomicU32::new(0),
+            supervisor_active: AtomicBool::new(false),
             pause_notify: Arc::new(Notify::new()),
+            worker_exit_notify: Arc::new(Notify::new()),
+            supervisor_exit_notify: Arc::new(Notify::new()),
+            lifecycle_mutex: AsyncMutex::new(()),
+            checkpoint_mutex: AsyncMutex::new(()),
             start_instant: Instant::now(),
         });
 
@@ -256,25 +354,63 @@ impl NativeDownloadEngine {
             .map(|r| Arc::clone(r.value()))
             .ok_or_else(|| DownloadEngineError::DownloadNotFound(download_id.to_string()))?;
 
-        if task.is_active.swap(true, Ordering::SeqCst) {
-            return Ok(());
+        loop {
+            let cur = task.lifecycle_state.load(Ordering::Acquire);
+            match cur {
+                STATE_RUNNING => return Ok(()),
+                STATE_COMPLETED => {
+                    if task.range_manager.is_finished() {
+                        return Ok(());
+                    }
+                    if task
+                        .lifecycle_state
+                        .compare_exchange(cur, STATE_RUNNING, Ordering::SeqCst, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        break;
+                    }
+                }
+                STATE_PAUSING => {
+                    return Err(DownloadEngineError::InvalidState(
+                        "Download is currently pausing".to_string(),
+                    ));
+                }
+                STATE_CANCELLING | STATE_CANCELLED => {
+                    return Err(DownloadEngineError::InvalidState(
+                        "Download has been cancelled".to_string(),
+                    ));
+                }
+                _ => {
+                    if task
+                        .lifecycle_state
+                        .compare_exchange(cur, STATE_RUNNING, Ordering::SeqCst, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        break;
+                    }
+                }
+            }
         }
 
         if task.range_manager.is_finished() {
             task.is_active.store(false, Ordering::SeqCst);
             task.is_completed.store(true, Ordering::Release);
             task.is_flushed.store(true, Ordering::Release);
+            task.lifecycle_state.store(STATE_COMPLETED, Ordering::Release);
             return Ok(());
         }
 
         *task.error_message.write() = None;
         task.is_completed.store(false, Ordering::Release);
         task.is_flushed.store(false, Ordering::Release);
+        task.is_active.store(true, Ordering::SeqCst);
         self.disk_writer.clear_error(&task.id);
         task.range_manager.reset_in_flight_on_resume();
         task.speed_estimator
             .write()
             .seed_bytes(task.range_manager.progress_bytes());
+        self.worker_pool.controller().register_download(&task.id, None);
+        task.supervisor_active.store(true, Ordering::Release);
 
         let scheduler = Arc::new(Scheduler::new(Arc::clone(&task.range_manager), 256 * 1024));
         let engine = Arc::clone(self);
@@ -291,7 +427,20 @@ impl NativeDownloadEngine {
         task: Arc<DownloadTask>,
         scheduler: Arc<Scheduler>,
     ) {
-        let initial_cap = self.worker_pool.current_tier().max(1);
+        let _sup_guard = SupervisorDropGuard {
+            task: Arc::clone(&task),
+            controller: Arc::clone(self.worker_pool.controller()),
+        };
+
+        if !task.is_running() {
+            return;
+        }
+
+        let initial_cap = self
+            .worker_pool
+            .controller()
+            .fair_target_for_download(&task.id)
+            .max(1);
 
         // If started with unknown total_size (e.g., user tapped Start before Detect Details),
         // auto-probe metadata now so we immediately discover Content-Length, ETag & Range splitting.
@@ -328,7 +477,13 @@ impl NativeDownloadEngine {
             |count: usize,
              next_id: &mut u32,
              handles: &mut Vec<(Arc<AtomicBool>, tokio::task::AbortHandle)>| {
+                if !task.is_running() {
+                    return;
+                }
                 for _ in 0..count {
+                    if !task.is_running() {
+                        break;
+                    }
                     let wid = *next_id;
                     *next_id = next_id.wrapping_add(1);
                     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -350,7 +505,7 @@ impl NativeDownloadEngine {
             .store(initial_target as u32, Ordering::Release);
         spawn_more(initial_target, &mut next_worker_id, &mut worker_handles);
 
-        let mut tick = tokio::time::interval(Duration::from_millis(150));
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
@@ -364,7 +519,7 @@ impl NativeDownloadEngine {
                 }
             }
 
-            if !task.is_active.load(Ordering::Acquire) {
+            if !task.is_running() {
                 break;
             }
 
@@ -380,14 +535,8 @@ impl NativeDownloadEngine {
             let now_ms = task.start_instant.elapsed().as_millis() as u64;
             let sup = task.range_manager.supervisor_snapshot(now_ms, 10_000);
 
-            // Check completion and execute guaranteed DiskWriter flush barrier
+            // Check completion; final flush happens after workers exit
             if sup.is_finished {
-                if let Err(flush_err) = self.disk_writer.flush_download(&task.id).await {
-                    *task.error_message.write() = Some(flush_err);
-                } else {
-                    task.is_flushed.store(true, Ordering::Release);
-                    task.is_completed.store(true, Ordering::Release);
-                }
                 task.is_active.store(false, Ordering::SeqCst);
                 task.pause_notify.notify_waiters();
                 break;
@@ -402,11 +551,14 @@ impl NativeDownloadEngine {
                 break;
             }
 
-            // 3. Adaptive Concurrency Control + Live Tier Scaling
+            // 3. Adaptive Concurrency Control + Live Fair-Share Tier Scaling
             let user_cap = if task.range_manager.unknown_size_mode.load(Ordering::Acquire) {
                 1
             } else {
-                self.worker_pool.current_tier().max(1)
+                self.worker_pool
+                    .controller()
+                    .fair_target_for_download(&task.id)
+                    .max(1)
             };
             let downloaded = sup.downloaded_bytes;
             let now_speed = task.speed_estimator.write().update(downloaded);
@@ -445,55 +597,67 @@ impl NativeDownloadEngine {
                 }
             }
 
-            // 5. Speculative Tail Hedging (capped by ~10% hedge budget & <= 2 active hedges)
+            // 5. Speculative Tail Hedging (enforced by GlobalResourceController + per-download hedge quota)
             let max_budget = (sup.total_chunks / 10).max(2);
-            if task.hedges_triggered.load(Ordering::Relaxed) < max_budget {
+            if task.is_running() && task.hedges_triggered.load(Ordering::Relaxed) < max_budget {
                 let active_hedge_len = active_hedges.lock().len();
                 if active_hedge_len < 2 {
                     if let Some((chunk, pos, end, gen)) =
                         task.range_manager.find_tail_hedge_candidate(now_ms)
                     {
-                        let mut guard = active_hedges.lock();
-                        if !guard.contains(&chunk.index) {
-                            guard.insert(chunk.index);
-                            drop(guard);
+                        let url_now = task.resolved_url.read().clone();
+                        let host_key = normalize_host_key(&url_now);
+                        if let Some(hedge_permit) = self
+                            .worker_pool
+                            .controller()
+                            .try_acquire_permit(&task.id, &host_key, true)
+                        {
+                            let mut guard = active_hedges.lock();
+                            if !guard.contains(&chunk.index) && task.is_running() {
+                                guard.insert(chunk.index);
+                                drop(guard);
 
-                            task.hedges_triggered.fetch_add(1, Ordering::Relaxed);
-                            let eng = Arc::clone(&self);
-                            let t = Arc::clone(&task);
-                            let hedges_ref = Arc::clone(&active_hedges);
-                            let hid = next_worker_id;
-                            next_worker_id = next_worker_id.wrapping_add(1);
-                            task.active_hedge_workers.fetch_add(1, Ordering::AcqRel);
+                                task.hedges_triggered.fetch_add(1, Ordering::Relaxed);
+                                let eng = Arc::clone(&self);
+                                let t = Arc::clone(&task);
+                                let hedges_ref = Arc::clone(&active_hedges);
+                                let hid = next_worker_id;
+                                next_worker_id = next_worker_id.wrapping_add(1);
+                                task.active_hedge_workers.fetch_add(1, Ordering::AcqRel);
 
-                            tokio::spawn(async move {
-                                let _hedge_guard = HedgeDropGuard(Arc::clone(&t));
-                                let url_now = t.resolved_url.read().clone();
-                                let worker = HttpWorker {
-                                    worker_id: hid,
-                                    dns_cache: Arc::clone(&eng.dns_cache),
-                                    tls_manager: Arc::clone(&eng.tls_manager),
-                                    buffer_pool: Arc::clone(&eng.buffer_pool),
-                                    disk_writer: Arc::clone(&eng.disk_writer),
-                                };
-                                let res = worker
-                                    .execute_tail_hedge(
-                                        &t.id,
-                                        &url_now,
-                                        Arc::clone(&chunk),
-                                        gen,
-                                        pos,
-                                        end,
-                                        &t.headers,
-                                        &t.is_active,
-                                        &t.pause_notify,
-                                    )
-                                    .await;
-                                if matches!(res, Ok(true)) {
-                                    t.range_manager.mark_completed(&chunk);
-                                }
-                                hedges_ref.lock().remove(&chunk.index);
-                            });
+                                tokio::spawn(async move {
+                                    let _hedge_guard = HedgeDropGuard(Arc::clone(&t));
+                                    let _permit = hedge_permit;
+                                    let worker = HttpWorker {
+                                        worker_id: hid,
+                                        dns_cache: Arc::clone(&eng.dns_cache),
+                                        tls_manager: Arc::clone(&eng.tls_manager),
+                                        buffer_pool: Arc::clone(&eng.buffer_pool),
+                                        disk_writer: Arc::clone(&eng.disk_writer),
+                                    };
+                                    let res = worker
+                                        .execute_tail_hedge(
+                                            &t.id,
+                                            &t.original_url,
+                                            &url_now,
+                                            &t.crossed_origin,
+                                            Arc::clone(&chunk),
+                                            gen,
+                                            pos,
+                                            end,
+                                            &t.headers,
+                                            &t.is_active,
+                                            &t.pause_notify,
+                                        )
+                                        .await;
+                                    if matches!(res, Ok(true)) {
+                                        t.range_manager.mark_completed(&chunk);
+                                    }
+                                    hedges_ref.lock().remove(&chunk.index);
+                                });
+                            } else {
+                                drop(hedge_permit);
+                            }
                         }
                     }
                 }
@@ -508,16 +672,38 @@ impl NativeDownloadEngine {
         while task.active_task_workers.load(Ordering::Acquire) > 0
             || task.active_hedge_workers.load(Ordering::Acquire) > 0
         {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::select! {
+                _ = task.worker_exit_notify.notified() => {},
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {},
+            }
         }
         drop(worker_handles);
-        if !task.is_flushed.load(Ordering::Acquire) {
-            let _ = self.disk_writer.flush_download(&task.id).await;
-            if task.range_manager.is_finished()
-                && self.disk_writer.get_last_error(&task.id).is_none()
-            {
-                task.is_flushed.store(true, Ordering::Release);
-                task.is_completed.store(true, Ordering::Release);
+
+        if !task.is_cancelling_or_cancelled() && !task.is_flushed.load(Ordering::Acquire) {
+            let _cp = task.checkpoint_mutex.lock().await;
+            if !task.is_cancelling_or_cancelled() && task.range_manager.is_finished() {
+                let captured = task.range_manager.capture_accepted_checkpoint();
+                match self
+                    .disk_writer
+                    .flush_download_with_policy(&task.id, DurabilityPolicy::SyncData)
+                    .await
+                {
+                    Ok(()) => {
+                        let (durable, _) = task.range_manager.commit_durable_checkpoint(&captured);
+                        self.disk_writer.set_durably_committed(&task.id, durable);
+                        task.is_flushed.store(true, Ordering::Release);
+                        task.is_completed.store(true, Ordering::Release);
+                        let _ = task.lifecycle_state.compare_exchange(
+                            STATE_RUNNING,
+                            STATE_COMPLETED,
+                            Ordering::SeqCst,
+                            Ordering::Acquire,
+                        );
+                    }
+                    Err(err) => {
+                        *task.error_message.write() = Some(err);
+                    }
+                }
             }
         }
         task.speed_estimator.write().reset_speed();
@@ -546,12 +732,51 @@ impl NativeDownloadEngine {
         };
 
         let mut conn_slot: Option<PersistentConn> = None;
+        let mut held_permit: Option<ResourcePermit> = None;
 
-        while task.is_active.load(Ordering::Acquire) && !stop_flag.load(Ordering::Acquire) {
+        while task.is_running() && !stop_flag.load(Ordering::Acquire) {
             let now_ms = task.start_instant.elapsed().as_millis() as u64;
             if let Some((chunk, expected_gen)) = scheduler.acquire_work(worker_id, now_ms) {
+                let host_key = normalize_host_key(&task.resolved_url.read());
+                let keep_existing = held_permit
+                    .as_ref()
+                    .is_some_and(|p| p.host_key() == host_key && !p.should_yield());
+                if !keep_existing {
+                    conn_slot = None;
+                    held_permit = None;
+                    match self
+                        .worker_pool
+                        .controller()
+                        .acquire_permit(
+                            &task.id,
+                            &host_key,
+                            false,
+                            &task.is_active,
+                            &task.pause_notify,
+                            Some(&stop_flag),
+                        )
+                        .await
+                    {
+                        Ok(permit) => {
+                            if !task.is_running() || stop_flag.load(Ordering::Acquire) {
+                                task.range_manager
+                                    .requeue_unstarted_chunk(&chunk, expected_gen);
+                                break;
+                            }
+                            held_permit = Some(permit);
+                        }
+                        Err(PermitAcquireError::Cancelled) => {
+                            task.range_manager
+                                .requeue_unstarted_chunk(&chunk, expected_gen);
+                            break;
+                        }
+                    }
+                }
+
                 let signals = TaskSharedSignals {
                     download_id: &task.id,
+                    original_url: &task.original_url,
+                    crossed_origin: &task.crossed_origin,
                     expected_total_size: &task.range_manager.total_size,
                     is_active: &task.is_active,
                     single_stream_active: &task.single_stream_active,
@@ -576,19 +801,33 @@ impl NativeDownloadEngine {
                 match outcome {
                     Ok(ChunkOutcome::Completed) => {
                         task.range_manager.mark_completed(&chunk);
+                        if held_permit.as_ref().is_some_and(|p| p.should_yield()) {
+                            conn_slot = None;
+                            held_permit = None;
+                        }
                         // Loop immediately with warm PersistentConn keep-alive!
                     }
                     Ok(ChunkOutcome::Paused) => {
+                        drop(conn_slot.take());
+                        drop(held_permit.take());
                         task.range_manager
-                            .requeue_chunk(&chunk, expected_gen, false);
+                            .requeue_unstarted_chunk(&chunk, expected_gen);
                         break;
                     }
                     Ok(ChunkOutcome::Replaced) => {
+                        if held_permit.as_ref().is_some_and(|p| p.should_yield()) {
+                            conn_slot = None;
+                            held_permit = None;
+                        }
                         // Superseded by slow-worker replacement or winning tail hedge
                     }
                     Ok(ChunkOutcome::Redirect { .. }) => {
+                        if held_permit.as_ref().is_some_and(|p| p.should_yield()) {
+                            conn_slot = None;
+                            held_permit = None;
+                        }
                         task.range_manager
-                            .requeue_chunk(&chunk, expected_gen, false);
+                            .requeue_unstarted_chunk(&chunk, expected_gen);
                     }
                     Ok(ChunkOutcome::ServerReturnedFullOk { content_length }) => {
                         // Server ignored Range header: safely reset to 1 sequential stream from offset 0
@@ -598,11 +837,15 @@ impl NativeDownloadEngine {
                                 .unknown_size_mode
                                 .store(true, Ordering::Release);
                         } else {
+                            drop(conn_slot.take());
+                            drop(held_permit.take());
                             break;
                         }
                     }
                     Err(DownloadEngineError::FileMutationDetected)
                     | Err(DownloadEngineError::InvalidUrl(_)) => {
+                        drop(conn_slot.take());
+                        drop(held_permit.take());
                         task.range_manager.requeue_chunk(&chunk, expected_gen, true);
                         *task.error_message.write() =
                             Some("Origin file changed or invalid URL".to_string());
@@ -611,6 +854,9 @@ impl NativeDownloadEngine {
                         break;
                     }
                     Err(err) => {
+                        // Always release socket & worker permit during transient retry backoff
+                        conn_slot = None;
+                        held_permit = None;
                         let retries = chunk.retry_count.load(Ordering::Relaxed);
                         let is_fatal = retries >= 6;
                         task.range_manager
@@ -637,6 +883,9 @@ impl NativeDownloadEngine {
                     }
                 }
             } else {
+                // Release socket & worker permit while idle waiting for stealable work
+                conn_slot = None;
+                held_permit = None;
                 if task.range_manager.is_finished() || !task.range_manager.has_pending_or_active() {
                     break;
                 }
@@ -655,6 +904,20 @@ impl NativeDownloadEngine {
                 }
             }
         }
+        drop(held_permit);
+    }
+
+    async fn await_task_quiescent(task: &DownloadTask) {
+        while task.active_task_workers.load(Ordering::Acquire) > 0
+            || task.active_hedge_workers.load(Ordering::Acquire) > 0
+            || task.supervisor_active.load(Ordering::Acquire)
+        {
+            tokio::select! {
+                _ = task.worker_exit_notify.notified() => {},
+                _ = task.supervisor_exit_notify.notified() => {},
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {},
+            }
+        }
     }
 
     pub async fn pause_download(&self, download_id: &str) -> Result<(), DownloadEngineError> {
@@ -664,26 +927,142 @@ impl NativeDownloadEngine {
             .map(|entry| Arc::clone(entry.value()))
             .ok_or_else(|| DownloadEngineError::DownloadNotFound(download_id.to_string()))?;
 
-        task.is_active.store(false, Ordering::SeqCst);
-        task.pause_notify.notify_waiters();
-        while task.active_task_workers.load(Ordering::Acquire) > 0
-            || task.active_hedge_workers.load(Ordering::Acquire) > 0
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        let _lifecycle_guard = task.lifecycle_mutex.lock().await;
+        let cur = task.lifecycle_state.load(Ordering::Acquire);
+        if cur == STATE_CANCELLING || cur == STATE_CANCELLED {
+            return Err(DownloadEngineError::Cancelled);
         }
-        self.disk_writer
-            .flush_download(download_id)
-            .await
-            .map_err(DownloadEngineError::IoError)?;
-        Ok(())
+        if cur == STATE_IDLE || cur == STATE_COMPLETED {
+            return Ok(());
+        }
+
+        task.lifecycle_state.store(STATE_PAUSING, Ordering::SeqCst);
+        task.is_active.store(false, Ordering::SeqCst);
+        self.worker_pool.controller().unregister_download(download_id);
+        task.pause_notify.notify_waiters();
+        Self::await_task_quiescent(&task).await;
+
+        let cp_res = self
+            .commit_checkpoint_internal(&task, DurabilityPolicy::SyncData)
+            .await;
+
+        let next_state = if task.is_completed.load(Ordering::Acquire) {
+            STATE_COMPLETED
+        } else {
+            STATE_IDLE
+        };
+        task.lifecycle_state.store(next_state, Ordering::Release);
+        cp_res.map(|_| ())
     }
 
-    pub fn remove_download(&self, download_id: &str) {
-        if let Some((_, task)) = self.downloads.remove(download_id) {
-            task.is_active.store(false, Ordering::SeqCst);
-            task.pause_notify.notify_waiters();
+    pub async fn checkpoint_download(
+        &self,
+        download_id: &str,
+        policy: DurabilityPolicy,
+    ) -> Result<CheckpointResult, DownloadEngineError> {
+        let task = self
+            .downloads
+            .get(download_id)
+            .map(|entry| Arc::clone(entry.value()))
+            .ok_or_else(|| DownloadEngineError::DownloadNotFound(download_id.to_string()))?;
+
+        if task.is_cancelling_or_cancelled() {
+            return Err(DownloadEngineError::Cancelled);
         }
-        self.disk_writer.unregister_file(download_id);
+        self.commit_checkpoint_internal(&task, policy).await
+    }
+
+    async fn commit_checkpoint_internal(
+        &self,
+        task: &DownloadTask,
+        policy: DurabilityPolicy,
+    ) -> Result<CheckpointResult, DownloadEngineError> {
+        let _cp_guard = task.checkpoint_mutex.lock().await;
+        if task.is_cancelling_or_cancelled() {
+            return Err(DownloadEngineError::Cancelled);
+        }
+
+        let captured = task.range_manager.capture_accepted_checkpoint();
+        self.disk_writer
+            .flush_download_with_policy(&task.id, policy)
+            .await
+            .map_err(DownloadEngineError::IoError)?;
+
+        let (durably_committed_bytes, chunks) =
+            task.range_manager.commit_durable_checkpoint(&captured);
+        self.disk_writer
+            .set_durably_committed(&task.id, durably_committed_bytes);
+
+        let (accepted, physical, durable) = self.disk_writer.byte_stages(&task.id);
+        let network_received_bytes = task.range_manager.progress_bytes().max(durable);
+        let writer_accepted_bytes = accepted.max(durable);
+        let physically_written_bytes = physical.max(durable);
+
+        Ok(CheckpointResult {
+            download_id: task.id.clone(),
+            network_received_bytes,
+            writer_accepted_bytes,
+            physically_written_bytes,
+            durably_committed_bytes: durable,
+            chunks,
+        })
+    }
+
+    pub async fn remove_download(&self, download_id: &str) -> Result<(), DownloadEngineError> {
+        self.remove_download_with_policy(download_id, DurabilityPolicy::SyncData)
+            .await
+    }
+
+    pub async fn remove_download_with_policy(
+        &self,
+        download_id: &str,
+        policy: DurabilityPolicy,
+    ) -> Result<(), DownloadEngineError> {
+        let Some(task) = self.downloads.get(download_id).map(|e| Arc::clone(e.value())) else {
+            self.disk_writer.unregister_file_only(download_id);
+            self.worker_pool.controller().unregister_download(download_id);
+            return Ok(());
+        };
+
+        let _lifecycle_guard = task.lifecycle_mutex.lock().await;
+        if task.lifecycle_state.load(Ordering::Acquire) == STATE_CANCELLED {
+            self.disk_writer.unregister_file_only(download_id);
+            self.worker_pool.controller().unregister_download(download_id);
+            self.downloads.remove(download_id);
+            return Ok(());
+        }
+
+        // 1-3: Mark CANCELLING atomically, block new workers & hedges, drop permit waiters
+        task.lifecycle_state
+            .store(STATE_CANCELLING, Ordering::SeqCst);
+        task.is_active.store(false, Ordering::SeqCst);
+        self.worker_pool.controller().unregister_download(download_id);
+
+        // 4: Cancel all active HTTP/stream tasks & chunk waiters immediately
+        task.pause_notify.notify_waiters();
+        task.range_manager.cancel_all_chunks();
+
+        // 5-6: Await full quiescence of all workers, hedge workers, and supervisor
+        Self::await_task_quiescent(&task).await;
+
+        // Drain any concurrent non-pausing checkpoint before flushing & closing FD
+        let _cp_guard = task.checkpoint_mutex.lock().await;
+
+        // 7-9: Send shard flush barriers, wait for all accepted writes, and sync per policy
+        let flush_res = self
+            .disk_writer
+            .flush_download_with_policy(download_id, policy)
+            .await;
+
+        // 10: Always unregister native file handle and remove task on cleanup completion
+        self.disk_writer.unregister_file_only(download_id);
+        self.worker_pool.controller().unregister_download(download_id);
+        task.lifecycle_state.store(STATE_CANCELLED, Ordering::Release);
+        drop(_cp_guard);
+        self.downloads.remove(download_id);
+
+        // 11: Propagate exact result cleanly without swallowing native cleanup errors
+        flush_res.map_err(DownloadEngineError::IoError)
     }
 
     pub fn set_concurrency(&self, tier: u32) {
@@ -782,6 +1161,8 @@ impl NativeDownloadEngine {
         let err_msg = task.error_message.read().clone();
         let status = if err_msg.is_some() {
             "Failed".to_string()
+        } else if task.is_cancelling_or_cancelled() {
+            "Cancelling".to_string()
         } else if task.is_completed.load(Ordering::Acquire)
             && task.is_flushed.load(Ordering::Acquire)
         {
@@ -801,12 +1182,17 @@ impl NativeDownloadEngine {
 
         let resolved_url = task.resolved_url.read().clone();
         let etag = task.expected_etag.read().clone();
+        let (accepted, physical, durable) = self.disk_writer.byte_stages(download_id);
 
         Some(DownloadSnapshot {
             download_id: download_id.to_string(),
             status,
             total_bytes: total,
             downloaded_bytes: downloaded,
+            network_received_bytes: downloaded,
+            writer_accepted_bytes: accepted.max(durable),
+            physically_written_bytes: physical.max(durable),
+            durably_committed_bytes: durable,
             speed_bps: speed,
             eta_seconds: eta,
             active_workers: task.active_task_workers.load(Ordering::Relaxed),

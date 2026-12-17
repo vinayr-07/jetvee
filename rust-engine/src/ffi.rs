@@ -1,15 +1,19 @@
 use crate::engine::NativeDownloadEngine;
 use crate::errors::DownloadEngineError;
 use crate::telemetry::{
-    ChunkSnapshot, DownloadSnapshot, EngineSnapshot, ProbeResult, SavedChunkState,
+    CheckpointResult, ChunkSnapshot, DownloadSnapshot, DurabilityPolicy, EngineSnapshot,
+    ProbeResult, SavedChunkState,
 };
+use crate::worker_pool::ResourceLimits;
 use std::fs::File;
 use std::sync::Arc;
 
 #[derive(uniffi::Object)]
 pub struct NativeEngineBridge {
-    runtime: Arc<tokio::runtime::Runtime>,
+    // Field order matters: `engine` MUST drop BEFORE `runtime` so DiskWriter shard
+    // channels close cleanly and worker_loop blocking threads exit before runtime shutdown.
     engine: Arc<NativeDownloadEngine>,
+    runtime: Arc<tokio::runtime::Runtime>,
 }
 
 #[uniffi::export]
@@ -24,7 +28,7 @@ impl NativeEngineBridge {
         );
         let _guard = runtime.enter();
         let engine = NativeDownloadEngine::new(concurrency_tier, max_memory_mb as usize);
-        Self { runtime, engine }
+        Self { engine, runtime }
     }
 
     pub fn probe_url(&self, url: String, headers: Vec<HeaderEntry>) -> ProbeResult {
@@ -94,9 +98,45 @@ impl NativeEngineBridge {
             .block_on(self.engine.pause_download(&download_id))
     }
 
-    pub fn remove_download(&self, download_id: String) {
+    pub fn remove_download(&self, download_id: String) -> Result<(), DownloadEngineError> {
         let _guard = self.runtime.enter();
-        self.engine.remove_download(&download_id)
+        self.runtime
+            .block_on(self.engine.remove_download(&download_id))
+    }
+
+    pub fn remove_download_with_policy(
+        &self,
+        download_id: String,
+        policy: DurabilityPolicy,
+    ) -> Result<(), DownloadEngineError> {
+        let _guard = self.runtime.enter();
+        self.runtime
+            .block_on(self.engine.remove_download_with_policy(&download_id, policy))
+    }
+
+    pub fn checkpoint_download(
+        &self,
+        download_id: String,
+        policy: DurabilityPolicy,
+    ) -> Result<CheckpointResult, DownloadEngineError> {
+        let _guard = self.runtime.enter();
+        self.runtime
+            .block_on(self.engine.checkpoint_download(&download_id, policy))
+    }
+
+    pub fn set_resource_limits(
+        &self,
+        global_capacity: u32,
+        per_download_capacity: u32,
+        per_host_capacity: u32,
+        max_hedges_per_download: u32,
+    ) {
+        self.engine.set_resource_limits(ResourceLimits {
+            global_capacity: global_capacity.max(1),
+            default_per_download_capacity: per_download_capacity.max(1),
+            default_per_host_capacity: per_host_capacity.max(1),
+            max_hedges_per_download: max_hedges_per_download.max(1),
+        });
     }
 
     pub fn set_concurrency_tier(&self, tier: u32) {
@@ -137,7 +177,16 @@ fn file_from_raw(raw_fd: i32) -> Result<File, DownloadEngineError> {
         if raw_fd < 0 {
             return Err(DownloadEngineError::InvalidFileDescriptor);
         }
-        Ok(unsafe { File::from_raw_fd(raw_fd) })
+        let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(DownloadEngineError::InvalidFileDescriptor);
+        }
+        let file = unsafe { File::from_raw_fd(raw_fd) };
+        let access_mode = flags & libc::O_ACCMODE;
+        if access_mode != libc::O_WRONLY && access_mode != libc::O_RDWR {
+            return Err(DownloadEngineError::InvalidFileDescriptor);
+        }
+        Ok(file)
     }
 
     #[cfg(windows)]
@@ -147,5 +196,32 @@ fn file_from_raw(raw_fd: i32) -> Result<File, DownloadEngineError> {
             return Err(DownloadEngineError::InvalidFileDescriptor);
         }
         Ok(unsafe { File::from_raw_handle(raw_fd as usize as *mut _) })
+    }
+}
+
+#[cfg(test)]
+mod ffi_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_negative_raw_fd_and_reports_unknown_ids() {
+        let bridge = NativeEngineBridge::new(8, 32);
+        let err = bridge
+            .add_download_with_fd(
+                "bad-fd".to_string(),
+                "https://example.com/a.bin".to_string(),
+                -1,
+                1024,
+                vec![],
+            )
+            .unwrap_err();
+        assert!(matches!(err, DownloadEngineError::InvalidFileDescriptor));
+
+        let cp_err = bridge
+            .checkpoint_download("missing".to_string(), DurabilityPolicy::SyncData)
+            .unwrap_err();
+        assert!(matches!(cp_err, DownloadEngineError::DownloadNotFound(_)));
+
+        assert!(bridge.remove_download("missing".to_string()).is_ok());
     }
 }

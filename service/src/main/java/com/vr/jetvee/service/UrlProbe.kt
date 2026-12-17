@@ -36,14 +36,14 @@ object UrlProbe {
             if (nativeRes.errorMessage != null) {
                 return@withContext UrlMetadata(
                     url = nativeRes.resolvedUrl,
-                    fileName = nativeRes.fileName,
+                    fileName = FilenameSanitizer.sanitizeFilename(nativeRes.fileName),
                     errorMessage = nativeRes.errorMessage
                 )
             }
             UrlMetadata(
                 url = nativeRes.resolvedUrl,
                 contentLength = nativeRes.contentLength,
-                fileName = nativeRes.fileName,
+                fileName = FilenameSanitizer.sanitizeFilename(nativeRes.fileName),
                 mimeType = nativeRes.mimeType,
                 acceptsRanges = nativeRes.acceptsRanges,
                 etag = nativeRes.etag,

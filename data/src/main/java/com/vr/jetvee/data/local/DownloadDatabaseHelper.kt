@@ -8,8 +8,25 @@ import com.vr.jetvee.data.model.Chunk
 import com.vr.jetvee.data.model.DownloadJob
 import com.vr.jetvee.data.model.DownloadStatus
 
+interface DownloadPersistence {
+    fun loadAllDownloads(): List<DownloadJob>
+    fun upsertDownload(job: DownloadJob)
+    fun deleteDownload(id: String)
+    fun saveChunks(downloadId: String, chunks: List<Chunk>)
+    fun saveDownloadCheckpoint(
+        downloadId: String,
+        durablyCommittedBytes: Long,
+        totalBytes: Long,
+        resolvedUrl: String,
+        etag: String?,
+        chunks: List<Chunk>,
+    )
+    fun loadChunks(downloadId: String): List<Chunk>
+}
+
 class DownloadDatabaseHelper(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, DATABASE_NAME, null, DATABASE_VERSION) {
+    SQLiteOpenHelper(context.applicationContext, DATABASE_NAME, null, DATABASE_VERSION),
+    DownloadPersistence {
 
     init {
         setWriteAheadLoggingEnabled(true)
@@ -17,7 +34,7 @@ class DownloadDatabaseHelper(context: Context) :
 
     companion object {
         private const val DATABASE_NAME = "jetvee_downloads.db"
-        private const val DATABASE_VERSION = 1
+        private const val DATABASE_VERSION = 2
 
         private const val TABLE_DOWNLOADS = "downloads"
         private const val TABLE_CHUNKS = "chunks"
@@ -34,6 +51,7 @@ class DownloadDatabaseHelper(context: Context) :
                 mime_type TEXT NOT NULL,
                 total_bytes INTEGER NOT NULL,
                 downloaded_bytes INTEGER NOT NULL,
+                durably_committed_bytes INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL,
                 staging_path TEXT,
                 destination_uri TEXT,
@@ -62,13 +80,18 @@ class DownloadDatabaseHelper(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS $TABLE_CHUNKS")
-        db.execSQL("DROP TABLE IF EXISTS $TABLE_DOWNLOADS")
-        onCreate(db)
+        if (oldVersion < 2) {
+            db.execSQL(
+                "ALTER TABLE $TABLE_DOWNLOADS ADD COLUMN durably_committed_bytes INTEGER NOT NULL DEFAULT 0"
+            )
+            db.execSQL(
+                "UPDATE $TABLE_DOWNLOADS SET durably_committed_bytes = downloaded_bytes WHERE status = 'COMPLETED'"
+            )
+        }
     }
 
     @Synchronized
-    fun loadAllDownloads(): List<DownloadJob> {
+    override fun loadAllDownloads(): List<DownloadJob> {
         val list = mutableListOf<DownloadJob>()
         readableDatabase.rawQuery(
             "SELECT * FROM $TABLE_DOWNLOADS ORDER BY created_at DESC",
@@ -78,11 +101,19 @@ class DownloadDatabaseHelper(context: Context) :
                 val rawStatus = runCatching {
                     DownloadStatus.valueOf(cursor.getString(cursor.getColumnIndexOrThrow("status")))
                 }.getOrDefault(DownloadStatus.PAUSED)
-                // Downloads that were active before process termination recover safely in PAUSED state
-                val normalizedStatus = if (rawStatus == DownloadStatus.DOWNLOADING || rawStatus == DownloadStatus.FINALIZING) {
-                    DownloadStatus.PAUSED
-                } else {
-                    rawStatus
+
+                val durableCol = cursor.getColumnIndex("durably_committed_bytes")
+                val durableBytes = if (durableCol >= 0) cursor.getLong(durableCol).coerceAtLeast(0L) else 0L
+                val persistedDownloaded = cursor.getLong(cursor.getColumnIndexOrThrow("downloaded_bytes")).coerceAtLeast(0L)
+
+                // Crash recovery invariant: downloads interrupted while DOWNLOADING or FINALIZING
+                // MUST recover strictly from durably committed bytes, never transient RAM counters.
+                val wasInterrupted = rawStatus == DownloadStatus.DOWNLOADING || rawStatus == DownloadStatus.FINALIZING
+                val normalizedStatus = if (wasInterrupted) DownloadStatus.PAUSED else rawStatus
+                val recoveredBytes = when {
+                    rawStatus == DownloadStatus.COMPLETED -> persistedDownloaded.coerceAtLeast(durableBytes)
+                    wasInterrupted -> durableBytes
+                    else -> durableBytes.coerceAtLeast(0L).let { if (it > 0L) it else persistedDownloaded }
                 }
 
                 list.add(
@@ -93,7 +124,7 @@ class DownloadDatabaseHelper(context: Context) :
                         fileName = cursor.getString(cursor.getColumnIndexOrThrow("file_name")),
                         mimeType = cursor.getString(cursor.getColumnIndexOrThrow("mime_type")),
                         totalBytes = cursor.getLong(cursor.getColumnIndexOrThrow("total_bytes")),
-                        downloadedBytes = cursor.getLong(cursor.getColumnIndexOrThrow("downloaded_bytes")),
+                        downloadedBytes = recoveredBytes,
                         status = normalizedStatus,
                         stagingPath = cursor.getString(cursor.getColumnIndexOrThrow("staging_path")),
                         destinationUri = cursor.getString(cursor.getColumnIndexOrThrow("destination_uri")),
@@ -105,7 +136,11 @@ class DownloadDatabaseHelper(context: Context) :
                             null
                         } else {
                             cursor.getLong(cursor.getColumnIndexOrThrow("completed_at"))
-                        }
+                        },
+                        networkReceivedBytes = recoveredBytes,
+                        writerAcceptedBytes = recoveredBytes,
+                        physicallyWrittenBytes = recoveredBytes,
+                        durablyCommittedBytes = durableBytes,
                     )
                 )
             }
@@ -114,7 +149,7 @@ class DownloadDatabaseHelper(context: Context) :
     }
 
     @Synchronized
-    fun upsertDownload(job: DownloadJob) {
+    override fun upsertDownload(job: DownloadJob) {
         val cv = ContentValues().apply {
             put("id", job.id)
             put("original_url", job.originalUrl)
@@ -123,6 +158,7 @@ class DownloadDatabaseHelper(context: Context) :
             put("mime_type", job.mimeType)
             put("total_bytes", job.totalBytes)
             put("downloaded_bytes", job.downloadedBytes)
+            put("durably_committed_bytes", job.durablyCommittedBytes)
             put("status", job.status.name)
             put("staging_path", job.stagingPath)
             put("destination_uri", job.destinationUri)
@@ -136,7 +172,7 @@ class DownloadDatabaseHelper(context: Context) :
     }
 
     @Synchronized
-    fun deleteDownload(id: String) {
+    override fun deleteDownload(id: String) {
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -149,22 +185,11 @@ class DownloadDatabaseHelper(context: Context) :
     }
 
     @Synchronized
-    fun saveChunks(downloadId: String, chunks: List<Chunk>) {
+    override fun saveChunks(downloadId: String, chunks: List<Chunk>) {
         val db = writableDatabase
         db.beginTransaction()
         try {
-            db.delete(TABLE_CHUNKS, "download_id = ?", arrayOf(downloadId))
-            for (c in chunks) {
-                val cv = ContentValues().apply {
-                    put("download_id", downloadId)
-                    put("chunk_index", c.index)
-                    put("start_offset", c.startOffset)
-                    put("end_offset", c.endOffset)
-                    put("written_bytes", c.writtenBytes)
-                    put("is_completed", if (c.isCompleted) 1 else 0)
-                }
-                db.insert(TABLE_CHUNKS, null, cv)
-            }
+            writeChunksInTransaction(db, downloadId, chunks)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -172,7 +197,53 @@ class DownloadDatabaseHelper(context: Context) :
     }
 
     @Synchronized
-    fun loadChunks(downloadId: String): List<Chunk> {
+    override fun saveDownloadCheckpoint(
+        downloadId: String,
+        durablyCommittedBytes: Long,
+        totalBytes: Long,
+        resolvedUrl: String,
+        etag: String?,
+        chunks: List<Chunk>,
+    ) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val cv = ContentValues().apply {
+                put("durably_committed_bytes", durablyCommittedBytes)
+                put("downloaded_bytes", durablyCommittedBytes)
+                if (totalBytes > 0L) {
+                    put("total_bytes", totalBytes)
+                }
+                put("resolved_url", resolvedUrl)
+                if (etag != null) {
+                    put("etag", etag)
+                }
+            }
+            db.update(TABLE_DOWNLOADS, cv, "id = ?", arrayOf(downloadId))
+            writeChunksInTransaction(db, downloadId, chunks)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun writeChunksInTransaction(db: SQLiteDatabase, downloadId: String, chunks: List<Chunk>) {
+        db.delete(TABLE_CHUNKS, "download_id = ?", arrayOf(downloadId))
+        for (c in chunks) {
+            val cv = ContentValues().apply {
+                put("download_id", downloadId)
+                put("chunk_index", c.index)
+                put("start_offset", c.startOffset)
+                put("end_offset", c.endOffset)
+                put("written_bytes", c.writtenBytes)
+                put("is_completed", if (c.isCompleted) 1 else 0)
+            }
+            db.insert(TABLE_CHUNKS, null, cv)
+        }
+    }
+
+    @Synchronized
+    override fun loadChunks(downloadId: String): List<Chunk> {
         val list = mutableListOf<Chunk>()
         readableDatabase.rawQuery(
             "SELECT * FROM $TABLE_CHUNKS WHERE download_id = ? ORDER BY chunk_index ASC",

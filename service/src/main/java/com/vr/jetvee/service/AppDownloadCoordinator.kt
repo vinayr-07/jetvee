@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import uniffi.jetvee_engine.DownloadSnapshot
+import uniffi.jetvee_engine.DurabilityPolicy
 import uniffi.jetvee_engine.SavedChunkState
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -31,22 +32,30 @@ data class EngineRuntimeState(
     val optimalWorkerCount: Int = 8,
     val configuredConcurrencyTier: Int = 32,
     val bufferPoolUsedMb: Double = 0.0,
-    val bufferPoolCapacityMb: Double = 384.0,
+    val bufferPoolCapacityMb: Double = 256.0,
     val activeDownloadsCount: Int = 0,
     val protocolMode: String = "HTTP/1.1 Keep-Alive",
     val hedgesTriggered: Int = 0,
     val slowReplacements: Int = 0,
     val isNetworkAvailable: Boolean = true,
+    val networkState: NetworkState = NetworkState(
+        status = ConnectivityStatus.ONLINE_VALIDATED,
+        hasNetwork = true,
+        hasInternetCapability = true,
+        isValidated = true,
+    ),
     val useFuseBypassStaging: Boolean = true,
-    val engineVersion: String = "Initializing..."
+    val engineVersion: String = "Initializing...",
 )
 
 /**
- * Application-scoped download coordinator that survives Activity recreation/destruction so
- * wake locks, snapshot polling, chunk checkpoints, and MediaStore finalization complete reliably
- * even when downloads finish in the background under UIDT JobService.
+ * Application-scoped download coordinator managing wake locks, telemetry polling,
+ * periodic durable checkpoints, serialized per-download mutations, and verified storage finalization.
  */
-class AppDownloadCoordinator private constructor(context: Context) {
+class AppDownloadCoordinator private constructor(
+    context: Context,
+    private val checkpointIntervalMs: Long = DEFAULT_CHECKPOINT_INTERVAL_MS,
+) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -54,6 +63,7 @@ class AppDownloadCoordinator private constructor(context: Context) {
     private val fileManager = FileManager(appContext)
     private val settingsStore = SettingsStore(appContext)
     private val powerManager = DownloadPowerManager(appContext)
+    private val opCoordinator = PerDownloadOperationCoordinator()
     private val connectivityObserver = ConnectivityObserver(appContext) {
         try {
             EngineBridge.invalidateDnsCache()
@@ -65,9 +75,12 @@ class AppDownloadCoordinator private constructor(context: Context) {
     val downloads: StateFlow<List<DownloadJob>> = repository.downloads
 
     private val finalizingIds = ConcurrentHashMap.newKeySet<String>()
-    private var pollTickCounter = 0
+    private val lastCheckpointAtMs = ConcurrentHashMap<String, Long>()
+    private val checkpointInFlight = ConcurrentHashMap.newKeySet<String>()
 
     companion object {
+        const val DEFAULT_CHECKPOINT_INTERVAL_MS = 10_000L
+
         @Volatile
         private var instance: AppDownloadCoordinator? = null
 
@@ -79,16 +92,23 @@ class AppDownloadCoordinator private constructor(context: Context) {
     }
 
     init {
+        EngineBridge.initialize(appContext)
         try {
             val version = EngineBridge.getEngineVersion()
-            _engineState.value = _engineState.value.copy(engineVersion = version)
+            val memBudgetMb = EngineBridge.configuredMemoryBudgetMb().toDouble()
+            _engineState.value = _engineState.value.copy(
+                engineVersion = version,
+                bufferPoolCapacityMb = if (memBudgetMb > 0.0) memBudgetMb else 256.0,
+            )
         } catch (e: Throwable) {
-            _engineState.value = _engineState.value.copy(engineVersion = "Native engine offline: ${e.message}")
+            _engineState.value = _engineState.value.copy(
+                engineVersion = "Native engine offline: ${e.message}"
+            )
         }
 
-        // Load SQLite download history and DataStore preferences off the main thread
+        // Recover persisted jobs using durably committed state off the main thread
         scope.launch {
-            repository.loadPersistedDownloads()
+            recoverInterruptedDownloads()
             val tier = settingsStore.concurrencyTierFlow.first()
             val bypass = settingsStore.fuseBypassEnabledFlow.first()
             try {
@@ -96,7 +116,7 @@ class AppDownloadCoordinator private constructor(context: Context) {
             } catch (_: Throwable) {}
             _engineState.value = _engineState.value.copy(
                 configuredConcurrencyTier = tier,
-                useFuseBypassStaging = bypass
+                useFuseBypassStaging = bypass,
             )
         }
 
@@ -105,8 +125,11 @@ class AppDownloadCoordinator private constructor(context: Context) {
         } catch (_: Throwable) {}
 
         scope.launch {
-            connectivityObserver.isNetworkAvailable.collect { online ->
-                _engineState.value = _engineState.value.copy(isNetworkAvailable = online)
+            connectivityObserver.networkState.collect { netState ->
+                _engineState.value = _engineState.value.copy(
+                    networkState = netState,
+                    isNetworkAvailable = netState.isNetworkAvailable,
+                )
             }
         }
 
@@ -131,16 +154,16 @@ class AppDownloadCoordinator private constructor(context: Context) {
                 _engineState.value = _engineState.value.copy(
                     activeDownloadsCount = active,
                     aggregateSpeedBps = aggSpeed,
-                    activeWorkerCount = workers
+                    activeWorkerCount = workers,
                 )
             }
         }
 
-        // Live 500ms native engine snapshot synchronizer
+        // Live 500ms UI telemetry loop (purely in-memory; NEVER writes SQLite every 500ms)
+        // Durable checkpoints run asynchronously on a configurable interval via flush barriers.
         scope.launch {
             while (isActive) {
                 delay(500)
-                pollTickCounter++
                 try {
                     val snapshot = EngineBridge.getEngineSnapshot()
                     _engineState.value = _engineState.value.copy(
@@ -152,65 +175,139 @@ class AppDownloadCoordinator private constructor(context: Context) {
                         protocolMode = snapshot.protocolMode,
                         hedgesTriggered = snapshot.hedgesTriggered.toInt(),
                         slowReplacements = snapshot.slowReplacements.toInt(),
-                        aggregateSpeedBps = snapshot.aggregateSpeedBps.toLong()
+                        aggregateSpeedBps = snapshot.aggregateSpeedBps.toLong(),
                     )
 
-                    val persistProgressNow = pollTickCounter % 4 == 0
+                    val nowMs = System.currentTimeMillis()
                     for (dl in repository.downloads.value) {
-                        if (dl.status == DownloadStatus.DOWNLOADING) {
-                            val dlSnapshot = EngineBridge.getDownloadSnapshot(dl.id) ?: continue
+                        if (dl.status != DownloadStatus.DOWNLOADING) continue
+                        val dlSnapshot = EngineBridge.getDownloadSnapshot(dl.id) ?: continue
 
-                            when {
-                                dlSnapshot.status == "Failed" -> {
-                                    val checkpointReady = runCatching {
-                                        EngineBridge.pauseDownload(dl.id)
-                                    }.isSuccess
-                                    if (checkpointReady) saveChunkCheckpoint(dl.id)
-                                    val finalSnap = runCatching {
-                                        EngineBridge.getDownloadSnapshot(dl.id)
-                                    }.getOrNull() ?: dlSnapshot
-                                    repository.updateProgress(
-                                        id = dl.id,
-                                        downloadedBytes = finalSnap.downloadedBytes.toLong(),
-                                        totalBytes = finalSnap.totalBytes.toLong(),
-                                        speedBps = 0L,
-                                        etaSeconds = 0L,
-                                        activeWorkers = 0,
-                                        optimalWorkers = finalSnap.optimalWorkers.toInt(),
-                                        protocol = finalSnap.protocol,
-                                        resolvedUrl = finalSnap.resolvedUrl,
-                                        etag = finalSnap.etag,
-                                        errorMessage = finalSnap.errorMessage ?: "Download failed",
-                                        status = DownloadStatus.FAILED,
-                                        persistToDb = true
-                                    )
-                                }
-
-                                dlSnapshot.status == "Completed" -> {
-                                    saveChunkCheckpoint(dl.id)
-                                    finalizeCompletedDownload(dl, dlSnapshot)
-                                }
-
-                                else -> {
-                                    repository.updateProgress(
-                                        id = dl.id,
-                                        downloadedBytes = dlSnapshot.downloadedBytes.toLong(),
-                                        totalBytes = dlSnapshot.totalBytes.toLong(),
-                                        speedBps = dlSnapshot.speedBps.toLong(),
-                                        etaSeconds = dlSnapshot.etaSeconds.toLong(),
-                                        activeWorkers = dlSnapshot.activeWorkers.toInt(),
-                                        optimalWorkers = dlSnapshot.optimalWorkers.toInt(),
-                                        protocol = dlSnapshot.protocol,
-                                        resolvedUrl = dlSnapshot.resolvedUrl,
-                                        etag = dlSnapshot.etag,
-                                        status = DownloadStatus.DOWNLOADING,
-                                        persistToDb = persistProgressNow
-                                    )
-                                }
+                        when (dlSnapshot.status) {
+                            "Failed" -> handleNativeFailure(dl, dlSnapshot)
+                            "Completed" -> finalizeCompletedDownload(dl, dlSnapshot)
+                            "Cancelling" -> {}
+                            else -> {
+                                repository.updateProgress(
+                                    id = dl.id,
+                                    downloadedBytes = dlSnapshot.downloadedBytes.toLong(),
+                                    totalBytes = dlSnapshot.totalBytes.toLong(),
+                                    speedBps = dlSnapshot.speedBps.toLong(),
+                                    etaSeconds = dlSnapshot.etaSeconds.toLong(),
+                                    activeWorkers = dlSnapshot.activeWorkers.toInt(),
+                                    optimalWorkers = dlSnapshot.optimalWorkers.toInt(),
+                                    protocol = dlSnapshot.protocol,
+                                    resolvedUrl = dlSnapshot.resolvedUrl,
+                                    etag = dlSnapshot.etag,
+                                    networkReceivedBytes = dlSnapshot.networkReceivedBytes.toLong(),
+                                    writerAcceptedBytes = dlSnapshot.writerAcceptedBytes.toLong(),
+                                    physicallyWrittenBytes = dlSnapshot.physicallyWrittenBytes.toLong(),
+                                    durablyCommittedBytes = dlSnapshot.durablyCommittedBytes.toLong(),
+                                    status = DownloadStatus.DOWNLOADING,
+                                    persistToDb = false,
+                                )
+                                maybeSchedulePeriodicCheckpoint(dl.id, nowMs)
                             }
                         }
                     }
                 } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    private suspend fun recoverInterruptedDownloads() {
+        repository.loadPersistedDownloads()
+        val persisted = repository.downloads.value
+        for (job in persisted) {
+            opCoordinator.withLock(job.id) {
+                if (job.status == DownloadStatus.FAILED || job.status == DownloadStatus.PAUSED) {
+                    lastCheckpointAtMs.remove(job.id)
+                }
+            }
+        }
+    }
+
+    private fun maybeSchedulePeriodicCheckpoint(downloadId: String, nowMs: Long) {
+        val last = lastCheckpointAtMs[downloadId] ?: nowMs.also {
+            lastCheckpointAtMs[downloadId] = it
+        }
+        if (nowMs - last < checkpointIntervalMs) return
+        if (!checkpointInFlight.add(downloadId)) return
+
+        scope.launch {
+            try {
+                if (repository.getDownload(downloadId)?.status != DownloadStatus.DOWNLOADING) {
+                    return@launch
+                }
+                val cp = EngineBridge.checkpointDownload(downloadId, DurabilityPolicy.SYNC_DATA)
+                val snap = runCatching { EngineBridge.getDownloadSnapshot(downloadId) }.getOrNull()
+                val chunks = cp.chunks.map { c ->
+                    Chunk(
+                        id = "${downloadId}_${c.index}",
+                        downloadId = downloadId,
+                        index = c.index.toInt(),
+                        startOffset = c.startOffset.toLong(),
+                        endOffset = c.endOffset.toLong(),
+                        writtenBytes = c.writtenBytes.toLong(),
+                        isCompleted = c.isCompleted,
+                    )
+                }
+                repository.commitDurableCheckpoint(
+                    downloadId = downloadId,
+                    durablyCommittedBytes = cp.durablyCommittedBytes.toLong(),
+                    totalBytes = snap?.totalBytes?.toLong() ?: 0L,
+                    resolvedUrl = snap?.resolvedUrl ?: "",
+                    etag = snap?.etag,
+                    chunks = chunks,
+                )
+                lastCheckpointAtMs[downloadId] = System.currentTimeMillis()
+            } catch (_: Throwable) {
+            } finally {
+                checkpointInFlight.remove(downloadId)
+            }
+        }
+    }
+
+    private fun handleNativeFailure(dl: DownloadJob, dlSnapshot: DownloadSnapshot) {
+        if (!finalizingIds.add(dl.id)) return
+        scope.launch {
+            try {
+                opCoordinator.withLock(dl.id) {
+                    val current = repository.getDownload(dl.id) ?: return@withLock
+                    if (current.status != DownloadStatus.DOWNLOADING) return@withLock
+
+                    val checkpoint = runCatching {
+                        EngineBridge.pauseDownload(dl.id)
+                        commitDurableCheckpointFromEngine(dl.id)
+                    }.getOrNull()
+
+                    val finalSnap = runCatching { EngineBridge.getDownloadSnapshot(dl.id) }.getOrNull()
+                        ?: dlSnapshot
+                    val durableBytes = checkpoint?.durablyCommittedBytes?.toLong()
+                        ?: finalSnap.durablyCommittedBytes.toLong()
+
+                    repository.updateProgress(
+                        id = dl.id,
+                        downloadedBytes = durableBytes,
+                        totalBytes = finalSnap.totalBytes.toLong(),
+                        speedBps = 0L,
+                        etaSeconds = 0L,
+                        activeWorkers = 0,
+                        optimalWorkers = finalSnap.optimalWorkers.toInt(),
+                        protocol = finalSnap.protocol,
+                        resolvedUrl = finalSnap.resolvedUrl,
+                        etag = finalSnap.etag,
+                        networkReceivedBytes = finalSnap.networkReceivedBytes.toLong(),
+                        writerAcceptedBytes = finalSnap.writerAcceptedBytes.toLong(),
+                        physicallyWrittenBytes = finalSnap.physicallyWrittenBytes.toLong(),
+                        durablyCommittedBytes = durableBytes,
+                        errorMessage = finalSnap.errorMessage ?: "Download failed",
+                        status = DownloadStatus.FAILED,
+                        persistToDb = true,
+                    )
+                }
+            } finally {
+                finalizingIds.remove(dl.id)
             }
         }
     }
@@ -228,53 +325,111 @@ class AppDownloadCoordinator private constructor(context: Context) {
             protocol = dlSnapshot.protocol,
             resolvedUrl = dlSnapshot.resolvedUrl,
             etag = dlSnapshot.etag,
+            networkReceivedBytes = dlSnapshot.networkReceivedBytes.toLong(),
+            writerAcceptedBytes = dlSnapshot.writerAcceptedBytes.toLong(),
+            physicallyWrittenBytes = dlSnapshot.physicallyWrittenBytes.toLong(),
+            durablyCommittedBytes = dlSnapshot.durablyCommittedBytes.toLong(),
             status = DownloadStatus.FINALIZING,
-            persistToDb = false
+            persistToDb = false,
         )
+
         scope.launch {
             try {
-                // Close native FD cleanly before copying/moving staged file into MediaStore
-                EngineBridge.removeDownload(dl.id)
+                opCoordinator.withLock(dl.id) {
+                    val latest = repository.getDownload(dl.id) ?: return@withLock
+                    if (latest.status == DownloadStatus.CANCELLED || latest.status == DownloadStatus.COMPLETED) {
+                        return@withLock
+                    }
 
-                var finalDestUri = dl.destinationUri
-                val stagedPath = dl.stagingPath
-                if (!stagedPath.isNullOrBlank()) {
-                    finalDestUri = fileManager
-                        .finalizeStagingToMediaStore(stagedPath, dl.fileName, dl.mimeType)
-                        .toString()
-                } else if (finalDestUri != null) {
-                    try {
-                        fileManager.markDownloadComplete(Uri.parse(finalDestUri))
-                    } catch (_: Throwable) {}
+                    // Persist durable checkpoint first so crash recovery has full committed chunks
+                    val cp = runCatching { commitDurableCheckpointFromEngine(dl.id) }.getOrNull()
+
+                    // Must close/remove native task cleanly BEFORE moving or deleting staging file
+                    EngineBridge.removeDownload(dl.id, DurabilityPolicy.SYNC_DATA)
+
+                    val expectedTotal = dlSnapshot.totalBytes.toLong()
+                        .let { if (it > 0L) it else latest.totalBytes }
+                    val stagedPath = latest.stagingPath
+                    val existingDestUri = latest.destinationUri
+
+                    val outcome: FinalizationOutcome = when {
+                        !stagedPath.isNullOrBlank() -> fileManager.finalizeStagingToMediaStore(
+                            stagingPath = stagedPath,
+                            fileName = latest.fileName,
+                            mimeType = latest.mimeType,
+                            expectedTotalBytes = expectedTotal,
+                        )
+                        !existingDestUri.isNullOrBlank() -> fileManager.markDownloadComplete(
+                            uri = Uri.parse(existingDestUri),
+                            expectedSizeBytes = expectedTotal,
+                        )
+                        else -> FinalizationOutcome.Failure(
+                            reason = "No staging path or destination URI to finalize",
+                            recoverableStagingPreserved = false,
+                        )
+                    }
+
+                    when (outcome) {
+                        is FinalizationOutcome.Success -> {
+                            lastCheckpointAtMs.remove(dl.id)
+                            val verifiedTotal = if (outcome.verifiedSizeBytes > 0L) {
+                                outcome.verifiedSizeBytes
+                            } else {
+                                expectedTotal
+                            }
+                            repository.updateProgress(
+                                id = dl.id,
+                                downloadedBytes = verifiedTotal,
+                                totalBytes = verifiedTotal,
+                                speedBps = 0L,
+                                etaSeconds = 0L,
+                                activeWorkers = 0,
+                                optimalWorkers = 0,
+                                protocol = dlSnapshot.protocol,
+                                resolvedUrl = dlSnapshot.resolvedUrl,
+                                etag = dlSnapshot.etag,
+                                destinationUri = outcome.destinationUriString,
+                                clearStagingPath = true,
+                                networkReceivedBytes = verifiedTotal,
+                                writerAcceptedBytes = verifiedTotal,
+                                physicallyWrittenBytes = verifiedTotal,
+                                durablyCommittedBytes = verifiedTotal,
+                                status = DownloadStatus.COMPLETED,
+                                persistToDb = true,
+                            )
+                        }
+                        is FinalizationOutcome.Failure -> {
+                            val durable = cp?.durablyCommittedBytes?.toLong()
+                                ?: dlSnapshot.durablyCommittedBytes.toLong()
+                            // Preserve recoverable stagingPath when finalization fails!
+                            repository.updateProgress(
+                                id = dl.id,
+                                downloadedBytes = durable,
+                                totalBytes = expectedTotal,
+                                speedBps = 0L,
+                                etaSeconds = 0L,
+                                activeWorkers = 0,
+                                durablyCommittedBytes = durable,
+                                clearStagingPath = !outcome.recoverableStagingPreserved,
+                                status = DownloadStatus.FAILED,
+                                errorMessage = "Storage finalization failed: ${outcome.reason}",
+                                persistToDb = true,
+                            )
+                        }
+                    }
                 }
-
-                repository.updateProgress(
-                    id = dl.id,
-                    downloadedBytes = dlSnapshot.downloadedBytes.toLong(),
-                    totalBytes = dlSnapshot.totalBytes.toLong(),
-                    speedBps = 0L,
-                    etaSeconds = 0L,
-                    activeWorkers = 0,
-                    optimalWorkers = 0,
-                    protocol = dlSnapshot.protocol,
-                    resolvedUrl = dlSnapshot.resolvedUrl,
-                    etag = dlSnapshot.etag,
-                    destinationUri = finalDestUri,
-                    clearStagingPath = true,
-                    status = DownloadStatus.COMPLETED,
-                    persistToDb = true
-                )
             } catch (e: Throwable) {
                 repository.updateProgress(
                     id = dl.id,
-                    downloadedBytes = dlSnapshot.downloadedBytes.toLong(),
+                    downloadedBytes = dlSnapshot.durablyCommittedBytes.toLong(),
                     totalBytes = dlSnapshot.totalBytes.toLong(),
                     speedBps = 0L,
                     etaSeconds = 0L,
                     activeWorkers = 0,
+                    durablyCommittedBytes = dlSnapshot.durablyCommittedBytes.toLong(),
                     status = DownloadStatus.FAILED,
-                    errorMessage = "Storage finalization failed: ${e.message}",
-                    persistToDb = true
+                    errorMessage = "Finalization failed: ${e.message}",
+                    persistToDb = true,
                 )
             } finally {
                 finalizingIds.remove(dl.id)
@@ -282,10 +437,10 @@ class AppDownloadCoordinator private constructor(context: Context) {
         }
     }
 
-    private fun saveChunkCheckpoint(downloadId: String) {
-        val nativeChunks = EngineBridge.getChunksSnapshot(downloadId)
-        if (nativeChunks.isEmpty()) return
-        val domainChunks = nativeChunks.map { c ->
+    private fun commitDurableCheckpointFromEngine(downloadId: String): uniffi.jetvee_engine.CheckpointResult {
+        val cp = EngineBridge.checkpointDownload(downloadId, DurabilityPolicy.SYNC_DATA)
+        val snap = runCatching { EngineBridge.getDownloadSnapshot(downloadId) }.getOrNull()
+        val domainChunks = cp.chunks.map { c ->
             Chunk(
                 id = "${downloadId}_${c.index}",
                 downloadId = downloadId,
@@ -293,10 +448,18 @@ class AppDownloadCoordinator private constructor(context: Context) {
                 startOffset = c.startOffset.toLong(),
                 endOffset = c.endOffset.toLong(),
                 writtenBytes = c.writtenBytes.toLong(),
-                isCompleted = c.status == "Completed"
+                isCompleted = c.isCompleted,
             )
         }
-        repository.saveChunksSnapshot(downloadId, domainChunks)
+        repository.commitDurableCheckpoint(
+            downloadId = downloadId,
+            durablyCommittedBytes = cp.durablyCommittedBytes.toLong(),
+            totalBytes = snap?.totalBytes?.toLong() ?: 0L,
+            resolvedUrl = snap?.resolvedUrl ?: "",
+            etag = snap?.etag,
+            chunks = domainChunks,
+        )
+        return cp
     }
 
     fun setConcurrencyTier(tier: Int) {
@@ -321,202 +484,239 @@ class AppDownloadCoordinator private constructor(context: Context) {
         fileName: String,
         totalBytes: Long,
         concurrencyTier: Int = _engineState.value.configuredConcurrencyTier,
-        mimeType: String = "application/octet-stream"
+        mimeType: String = "application/octet-stream",
     ) {
+        val downloadId = UUID.randomUUID().toString()
+        val safeFileName = FilenameSanitizer.sanitizeFilename(fileName)
         scope.launch {
-            val downloadId = UUID.randomUUID().toString()
-            var stagingPath: String? = null
-            var destUriStr: String? = null
-            var rawFdToClose: Int? = null
-            try {
-                // FUSE-bypass staging needs 2x temporary space (staged .part + MediaStore copy).
-                // If disk headroom is tight for a known size, write directly to MediaStore instead.
-                val preferStaging = _engineState.value.useFuseBypassStaging
-                val useStaging = if (preferStaging && totalBytes > 0L) {
-                    val availableBytes = runCatching {
-                        StatFs(appContext.filesDir.absolutePath).availableBytes
-                    }.getOrDefault(Long.MAX_VALUE)
-                    availableBytes >= (totalBytes * 2L + 64L * 1024L * 1024L)
-                } else {
-                    preferStaging
+            opCoordinator.withLock(downloadId) {
+                var stagingPath: String? = null
+                var destUriStr: String? = null
+                var pfd: ParcelFileDescriptor? = null
+                var ownershipTransferred = false
+                try {
+                    val preferStaging = _engineState.value.useFuseBypassStaging
+                    val useStaging = if (preferStaging && totalBytes > 0L) {
+                        val availableBytes = runCatching {
+                            StatFs(appContext.filesDir.absolutePath).availableBytes
+                        }.getOrDefault(Long.MAX_VALUE)
+                        availableBytes >= (totalBytes * 2L + 64L * 1024L * 1024L)
+                    } else {
+                        preferStaging
+                    }
+
+                    if (useStaging) {
+                        val (path, openedPfd) = fileManager.createStagedDestination(downloadId)
+                        stagingPath = path
+                        pfd = openedPfd
+                    } else {
+                        val (uri, openedPfd) = fileManager.createDownloadDestination(safeFileName, mimeType)
+                        destUriStr = uri.toString()
+                        pfd = openedPfd
+                    }
+
+                    val job = DownloadJob(
+                        id = downloadId,
+                        originalUrl = url,
+                        resolvedUrl = url,
+                        fileName = safeFileName,
+                        totalBytes = totalBytes,
+                        downloadedBytes = 0L,
+                        mimeType = mimeType,
+                        stagingPath = stagingPath,
+                        destinationUri = destUriStr,
+                        status = DownloadStatus.DOWNLOADING,
+                        activeWorkers = concurrencyTier.coerceAtMost(8),
+                    )
+                    repository.upsertDownload(job)
+
+                    EngineBridge.setConcurrencyTier(concurrencyTier)
+                    DownloadServiceCoordinator.ensureUidtScheduled(appContext, totalBytes)
+                    powerManager.setDownloadsActive(true)
+
+                    val descriptorToTransfer = pfd ?: throw IllegalStateException("Missing destination descriptor")
+                    pfd = null
+                    EngineBridge.addDownload(
+                        downloadId = downloadId,
+                        url = url,
+                        pfd = descriptorToTransfer,
+                        totalSize = totalBytes,
+                    )
+                    ownershipTransferred = true
+                    EngineBridge.startDownload(downloadId)
+                    lastCheckpointAtMs[downloadId] = System.currentTimeMillis()
+                } catch (e: Throwable) {
+                    pfd?.let { leftover -> runCatching { leftover.close() } }
+                    if (ownershipTransferred) {
+                        runCatching { EngineBridge.removeDownload(downloadId) }
+                    }
+                    android.util.Log.e("Jetvee", "Failed to initialize download for $url", e)
+                    val failedJob = DownloadJob(
+                        id = downloadId,
+                        originalUrl = url,
+                        resolvedUrl = url,
+                        fileName = safeFileName,
+                        totalBytes = totalBytes,
+                        downloadedBytes = 0L,
+                        mimeType = mimeType,
+                        stagingPath = stagingPath,
+                        destinationUri = destUriStr,
+                        status = DownloadStatus.FAILED,
+                        errorMessage = e.message ?: e.javaClass.simpleName,
+                    )
+                    repository.upsertDownload(failedJob)
                 }
-                val rawFd: Int
-
-                if (useStaging) {
-                    val (path, fd) = fileManager.createStagedDestination(downloadId)
-                    stagingPath = path
-                    rawFd = fd
-                } else {
-                    val (uri, fd) = fileManager.createDownloadDestination(fileName, mimeType)
-                    destUriStr = uri.toString()
-                    rawFd = fd
-                }
-                rawFdToClose = rawFd
-
-                val job = DownloadJob(
-                    id = downloadId,
-                    originalUrl = url,
-                    resolvedUrl = url,
-                    fileName = fileName,
-                    totalBytes = totalBytes,
-                    downloadedBytes = 0L,
-                    mimeType = mimeType,
-                    stagingPath = stagingPath,
-                    destinationUri = destUriStr,
-                    status = DownloadStatus.DOWNLOADING,
-                    activeWorkers = concurrencyTier.coerceAtMost(8)
-                )
-                repository.upsertDownload(job)
-
-                EngineBridge.setConcurrencyTier(concurrencyTier)
-                DownloadServiceCoordinator.ensureUidtScheduled(appContext, totalBytes)
-                powerManager.setDownloadsActive(true)
-
-                rawFdToClose = null // Native FFI takes ownership as soon as it is called.
-                EngineBridge.addDownload(
-                    downloadId = downloadId,
-                    url = url,
-                    rawFd = rawFd,
-                    totalSize = totalBytes
-                )
-                EngineBridge.startDownload(downloadId)
-            } catch (e: Throwable) {
-                rawFdToClose?.let { fd -> runCatching { ParcelFileDescriptor.adoptFd(fd).close() } }
-                android.util.Log.e("Jetvee", "Failed to initialize download for $url", e)
-                val failedJob = DownloadJob(
-                    id = downloadId,
-                    originalUrl = url,
-                    resolvedUrl = url,
-                    fileName = fileName,
-                    totalBytes = totalBytes,
-                    downloadedBytes = 0L,
-                    mimeType = mimeType,
-                    stagingPath = stagingPath,
-                    destinationUri = destUriStr,
-                    status = DownloadStatus.FAILED,
-                    errorMessage = e.message ?: e.javaClass.simpleName
-                )
-                repository.upsertDownload(failedJob)
             }
         }
     }
 
     fun togglePauseResume(id: String) {
-        val job = repository.getDownload(id) ?: return
         scope.launch {
-            if (job.status == DownloadStatus.DOWNLOADING) {
-                val checkpointReady = try {
-                    EngineBridge.pauseDownload(id)
-                    true
-                } catch (e: Throwable) {
-                    repository.updateProgress(
-                        id = id,
-                        downloadedBytes = job.downloadedBytes,
-                        speedBps = 0L,
-                        etaSeconds = 0L,
-                        activeWorkers = 0,
-                        errorMessage = e.message ?: "Could not safely checkpoint this download",
-                        status = DownloadStatus.FAILED,
-                        persistToDb = true
-                    )
-                    false
-                }
-                if (!checkpointReady) return@launch
-                saveChunkCheckpoint(id)
-                val flushedSnap = runCatching { EngineBridge.getDownloadSnapshot(id) }.getOrNull()
-                repository.updateProgress(
-                    id = id,
-                    downloadedBytes = flushedSnap?.downloadedBytes?.toLong() ?: job.downloadedBytes,
-                    totalBytes = flushedSnap?.totalBytes?.toLong(),
-                    speedBps = 0L,
-                    etaSeconds = flushedSnap?.etaSeconds?.toLong() ?: job.etaSeconds,
-                    activeWorkers = 0,
-                    status = DownloadStatus.PAUSED,
-                    persistToDb = true
-                )
-            } else if (job.status == DownloadStatus.PAUSED || job.status == DownloadStatus.FAILED) {
-                val nativeExists = try {
-                    EngineBridge.getDownloadSnapshot(id) != null
-                } catch (_: Throwable) {
-                    false
-                }
-
-                if (!nativeExists) {
-                    val existingStagingPath = job.stagingPath
-                    val existingDestinationUri = job.destinationUri
-                    val savedChunks = repository.loadSavedChunks(id).map { c ->
-                        SavedChunkState(
-                            index = c.index.toUInt(),
-                            startOffset = c.startOffset.toULong(),
-                            endOffset = c.endOffset.toULong(),
-                            writtenBytes = c.writtenBytes.toULong(),
-                            isCompleted = c.isCompleted
-                        )
-                    }
-                    val fd = when {
-                        !existingStagingPath.isNullOrBlank() -> fileManager.openExistingStagedFile(existingStagingPath)
-                        !existingDestinationUri.isNullOrBlank() -> fileManager.openExistingDestination(existingDestinationUri)
-                        else -> null
-                    }
-                    if (fd != null) {
-                        EngineBridge.addDownloadResumable(
-                            downloadId = id,
-                            url = job.resolvedUrl,
-                            rawFd = fd,
-                            totalSize = job.totalBytes,
-                            savedChunks = savedChunks,
-                            etag = job.etag
-                        )
-                    } else {
-                        repository.saveChunksSnapshot(id, emptyList())
-                        job.destinationUri?.let { fileManager.deleteFile(it) }
-                        val (newPath, newFd) = fileManager.createStagedDestination(id)
+            opCoordinator.withLock(id) {
+                val job = repository.getDownload(id) ?: return@withLock
+                if (job.status == DownloadStatus.DOWNLOADING) {
+                    val cp = try {
+                        EngineBridge.pauseDownload(id)
+                        commitDurableCheckpointFromEngine(id)
+                    } catch (e: Throwable) {
                         repository.updateProgress(
                             id = id,
-                            downloadedBytes = 0L,
+                            downloadedBytes = job.durablyCommittedBytes,
                             speedBps = 0L,
                             etaSeconds = 0L,
                             activeWorkers = 0,
-                            stagingPath = newPath,
-                            clearDestinationUri = true,
-                            persistToDb = true
+                            errorMessage = e.message ?: "Could not safely checkpoint this download",
+                            status = DownloadStatus.FAILED,
+                            persistToDb = true,
                         )
-                        EngineBridge.addDownload(
-                            downloadId = id,
-                            url = job.resolvedUrl,
-                            rawFd = newFd,
-                            totalSize = job.totalBytes
-                        )
+                        return@withLock
                     }
-                }
-
-                DownloadServiceCoordinator.ensureUidtScheduled(appContext, job.totalBytes)
-                powerManager.setDownloadsActive(true)
-                try {
-                    EngineBridge.startDownload(id)
-                } catch (e: Throwable) {
+                    val flushedSnap = runCatching { EngineBridge.getDownloadSnapshot(id) }.getOrNull()
+                    val durableBytes = cp.durablyCommittedBytes.toLong()
                     repository.updateProgress(
                         id = id,
-                        downloadedBytes = job.downloadedBytes,
+                        downloadedBytes = durableBytes,
+                        totalBytes = flushedSnap?.totalBytes?.toLong(),
                         speedBps = 0L,
-                        etaSeconds = 0L,
+                        etaSeconds = flushedSnap?.etaSeconds?.toLong() ?: job.etaSeconds,
                         activeWorkers = 0,
-                        errorMessage = e.message,
-                        status = DownloadStatus.FAILED,
-                        persistToDb = true
+                        networkReceivedBytes = flushedSnap?.networkReceivedBytes?.toLong(),
+                        writerAcceptedBytes = flushedSnap?.writerAcceptedBytes?.toLong(),
+                        physicallyWrittenBytes = flushedSnap?.physicallyWrittenBytes?.toLong(),
+                        durablyCommittedBytes = durableBytes,
+                        status = DownloadStatus.PAUSED,
+                        persistToDb = true,
                     )
-                    return@launch
-                }
+                } else if (job.status == DownloadStatus.PAUSED || job.status == DownloadStatus.FAILED) {
+                    val nativeExists = try {
+                        EngineBridge.getDownloadSnapshot(id) != null
+                    } catch (_: Throwable) {
+                        false
+                    }
 
-                repository.updateProgress(
-                    id = id,
-                    downloadedBytes = job.downloadedBytes,
-                    speedBps = job.speedBps,
-                    etaSeconds = job.etaSeconds,
-                    activeWorkers = _engineState.value.configuredConcurrencyTier.coerceAtMost(8),
-                    status = DownloadStatus.DOWNLOADING,
-                    persistToDb = true
-                )
+                    if (!nativeExists) {
+                        val existingStagingPath = job.stagingPath
+                        val existingDestinationUri = job.destinationUri
+                        val savedChunks = repository.loadSavedChunks(id).map { c ->
+                            SavedChunkState(
+                                index = c.index.toUInt(),
+                                startOffset = c.startOffset.toULong(),
+                                endOffset = c.endOffset.toULong(),
+                                writtenBytes = c.writtenBytes.toULong(),
+                                isCompleted = c.isCompleted,
+                            )
+                        }
+                        val openedPfd = when {
+                            !existingStagingPath.isNullOrBlank() ->
+                                runCatching { fileManager.openExistingStagedFile(existingStagingPath) }.getOrNull()
+                            !existingDestinationUri.isNullOrBlank() ->
+                                fileManager.openExistingDestination(existingDestinationUri)
+                            else -> null
+                        }
+
+                        var pendingPfd: ParcelFileDescriptor? = openedPfd
+                        try {
+                            if (pendingPfd != null) {
+                                val transferPfd = pendingPfd
+                                pendingPfd = null
+                                EngineBridge.addDownloadResumable(
+                                    downloadId = id,
+                                    url = job.resolvedUrl,
+                                    pfd = transferPfd,
+                                    totalSize = job.totalBytes,
+                                    savedChunks = savedChunks,
+                                    etag = job.etag,
+                                )
+                            } else {
+                                repository.saveChunksSnapshot(id, emptyList())
+                                job.destinationUri?.let { fileManager.deleteFile(it) }
+                                val (newPath, newPfd) = fileManager.createStagedDestination(id)
+                                pendingPfd = newPfd
+                                repository.updateProgress(
+                                    id = id,
+                                    downloadedBytes = 0L,
+                                    speedBps = 0L,
+                                    etaSeconds = 0L,
+                                    activeWorkers = 0,
+                                    stagingPath = newPath,
+                                    clearDestinationUri = true,
+                                    durablyCommittedBytes = 0L,
+                                    persistToDb = true,
+                                )
+                                val transferPfd = pendingPfd
+                                pendingPfd = null
+                                EngineBridge.addDownload(
+                                    downloadId = id,
+                                    url = job.resolvedUrl,
+                                    pfd = transferPfd,
+                                    totalSize = job.totalBytes,
+                                )
+                            }
+                        } catch (e: Throwable) {
+                            pendingPfd?.let { leftover -> runCatching { leftover.close() } }
+                            repository.updateProgress(
+                                id = id,
+                                downloadedBytes = job.durablyCommittedBytes,
+                                speedBps = 0L,
+                                etaSeconds = 0L,
+                                activeWorkers = 0,
+                                errorMessage = e.message ?: "Failed to reopen download target",
+                                status = DownloadStatus.FAILED,
+                                persistToDb = true,
+                            )
+                            return@withLock
+                        }
+                    }
+
+                    DownloadServiceCoordinator.ensureUidtScheduled(appContext, job.totalBytes)
+                    powerManager.setDownloadsActive(true)
+                    try {
+                        EngineBridge.startDownload(id)
+                    } catch (e: Throwable) {
+                        repository.updateProgress(
+                            id = id,
+                            downloadedBytes = job.durablyCommittedBytes,
+                            speedBps = 0L,
+                            etaSeconds = 0L,
+                            activeWorkers = 0,
+                            errorMessage = e.message,
+                            status = DownloadStatus.FAILED,
+                            persistToDb = true,
+                        )
+                        return@withLock
+                    }
+
+                    lastCheckpointAtMs[id] = System.currentTimeMillis()
+                    repository.updateProgress(
+                        id = id,
+                        downloadedBytes = job.durablyCommittedBytes.takeIf { it > 0L } ?: job.downloadedBytes,
+                        speedBps = 0L,
+                        etaSeconds = job.etaSeconds,
+                        activeWorkers = _engineState.value.configuredConcurrencyTier.coerceAtMost(8),
+                        status = DownloadStatus.DOWNLOADING,
+                        persistToDb = true,
+                    )
+                }
             }
         }
     }
@@ -525,41 +725,77 @@ class AppDownloadCoordinator private constructor(context: Context) {
         scope.launch {
             val activeJobs = repository.downloads.value.filter { it.status == DownloadStatus.DOWNLOADING }
             for (job in activeJobs) {
-                val checkpointReady = try {
-                    EngineBridge.pauseDownload(job.id)
-                    true
-                } catch (_: Throwable) {
-                    false
+                opCoordinator.withLock(job.id) {
+                    val latest = repository.getDownload(job.id) ?: return@withLock
+                    if (latest.status != DownloadStatus.DOWNLOADING) return@withLock
+                    val cp = try {
+                        EngineBridge.pauseDownload(job.id)
+                        commitDurableCheckpointFromEngine(job.id)
+                    } catch (e: Throwable) {
+                        repository.updateProgress(
+                            id = job.id,
+                            downloadedBytes = latest.durablyCommittedBytes,
+                            speedBps = 0L,
+                            etaSeconds = 0L,
+                            activeWorkers = 0,
+                            errorMessage = e.message ?: "Could not safely checkpoint this download",
+                            status = DownloadStatus.FAILED,
+                            persistToDb = true,
+                        )
+                        return@withLock
+                    }
+                    val flushedSnap = runCatching { EngineBridge.getDownloadSnapshot(job.id) }.getOrNull()
+                    val durableBytes = cp.durablyCommittedBytes.toLong()
+                    repository.updateProgress(
+                        id = job.id,
+                        downloadedBytes = durableBytes,
+                        totalBytes = flushedSnap?.totalBytes?.toLong(),
+                        speedBps = 0L,
+                        etaSeconds = flushedSnap?.etaSeconds?.toLong() ?: latest.etaSeconds,
+                        activeWorkers = 0,
+                        durablyCommittedBytes = durableBytes,
+                        errorMessage = null,
+                        status = DownloadStatus.PAUSED,
+                        persistToDb = true,
+                    )
                 }
-                if (checkpointReady) saveChunkCheckpoint(job.id)
-                val flushedSnap = if (checkpointReady) {
-                    runCatching { EngineBridge.getDownloadSnapshot(job.id) }.getOrNull()
-                } else null
-                repository.updateProgress(
-                    id = job.id,
-                    downloadedBytes = flushedSnap?.downloadedBytes?.toLong() ?: job.downloadedBytes,
-                    totalBytes = flushedSnap?.totalBytes?.toLong(),
-                    speedBps = 0L,
-                    etaSeconds = flushedSnap?.etaSeconds?.toLong() ?: job.etaSeconds,
-                    activeWorkers = 0,
-                    errorMessage = if (checkpointReady) null else "Could not safely checkpoint this download",
-                    status = if (checkpointReady) DownloadStatus.PAUSED else DownloadStatus.FAILED,
-                    persistToDb = true
-                )
             }
         }
     }
 
+    /**
+     * Enforces native-first race-safe deletion: deletes associated files and database records
+     * ONLY after native engine worker/supervisor quiescence, flush, sync, and unregistration succeed.
+     * Native removal errors are never swallowed.
+     */
     fun deleteDownload(id: String, deleteFileFromStorage: Boolean) {
-        val job = repository.getDownload(id)
         scope.launch {
-            try {
-                EngineBridge.removeDownload(id)
-            } catch (_: Throwable) {}
+            opCoordinator.withLock(id) {
+                val job = repository.getDownload(id)
+                try {
+                    EngineBridge.removeDownload(id, DurabilityPolicy.SYNC_DATA)
+                } catch (e: Throwable) {
+                    android.util.Log.e("Jetvee", "Native removal failed for $id", e)
+                    if (job != null) {
+                        repository.updateProgress(
+                            id = id,
+                            downloadedBytes = job.durablyCommittedBytes,
+                            speedBps = 0L,
+                            etaSeconds = 0L,
+                            activeWorkers = 0,
+                            status = DownloadStatus.FAILED,
+                            errorMessage = "Native cleanup failed before delete: ${e.message}",
+                            persistToDb = true,
+                        )
+                    }
+                    return@withLock
+                }
 
-            val uriToDelete = if (deleteFileFromStorage) job?.destinationUri else null
-            fileManager.deleteFile(uriToDelete, job?.stagingPath)
-            repository.removeDownload(id)
+                lastCheckpointAtMs.remove(id)
+                val uriToDelete = if (deleteFileFromStorage) job?.destinationUri else null
+                fileManager.deleteFile(uriToDelete, job?.stagingPath)
+                repository.removeDownload(id)
+            }
         }
     }
 }
