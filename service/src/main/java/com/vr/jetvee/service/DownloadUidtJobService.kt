@@ -9,6 +9,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.os.Build
 import android.util.Log
+import com.vr.jetvee.data.model.DownloadStatus
 import com.vr.jetvee.engine.EngineBridge
 import kotlinx.coroutines.*
 
@@ -58,6 +59,8 @@ class DownloadUidtJobService : JobService() {
     private var monitorJob: Job? = null
 
     override fun onStartJob(params: JobParameters?): Boolean {
+        // Ensure Application-scoped coordinator stays active even if Activity is closed
+        AppDownloadCoordinator.getInstance(applicationContext)
         val notificationHelper = NotificationHelper(applicationContext)
         val notificationManager =
             applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -82,17 +85,27 @@ class DownloadUidtJobService : JobService() {
         monitorJob = serviceScope.launch {
             while (isActive) {
                 try {
+                    val coordinator = AppDownloadCoordinator.getInstance(applicationContext)
+                    val activeJobs = coordinator.downloads.value.filter {
+                        it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.FINALIZING
+                    }
                     val snap = EngineBridge.getEngineSnapshot()
-                    if (snap.activeDownloadsCount == 0u) {
+                    if (snap.activeDownloadsCount == 0u && activeJobs.none { it.status == DownloadStatus.FINALIZING }) {
                         notificationManager.cancel(NotificationHelper.NOTIFICATION_ID)
                         jobFinished(params, false)
                         break
                     }
+                    val activeTotalBytes = activeJobs.sumOf { it.totalBytes.coerceAtLeast(0L) }
+                    val activeDownloadedBytes = if (activeJobs.isNotEmpty()) {
+                        activeJobs.sumOf { it.downloadedBytes.coerceAtLeast(0L) }
+                    } else {
+                        snap.totalDownloadedBytes.toLong()
+                    }
                     val note = notificationHelper.buildDownloadNotification(
-                        activeCount = snap.activeDownloadsCount.toInt(),
+                        activeCount = activeJobs.size.coerceAtLeast(snap.activeDownloadsCount.toInt()),
                         speedBps = snap.aggregateSpeedBps.toLong(),
-                        totalBytes = 0L,
-                        downloadedBytes = snap.totalDownloadedBytes.toLong()
+                        totalBytes = activeTotalBytes,
+                        downloadedBytes = activeDownloadedBytes
                     )
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && params != null) {
                         setNotification(

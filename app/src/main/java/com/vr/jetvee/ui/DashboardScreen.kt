@@ -248,7 +248,7 @@ fun DownloadOptionsBottomSheet(
                     leadingContent = { Text("📂", style = MaterialTheme.typography.titleMedium) },
                     modifier = Modifier.clickable { onOpenFile() }
                 )
-            } else {
+            } else if (job.status != DownloadStatus.FINALIZING) {
                 ListItem(
                     headlineContent = { Text(if (job.status == DownloadStatus.DOWNLOADING) "Pause Download" else "Resume Download") },
                     leadingContent = { Text("⏯️", style = MaterialTheme.typography.titleMedium) },
@@ -483,10 +483,11 @@ fun DownloadCard(
                     modifier = Modifier.weight(1f)
                 )
                 Text(
-                    text = job.status.name,
+                    text = if (job.status == DownloadStatus.FINALIZING) "SAVING TO STORAGE" else job.status.name,
                     style = MaterialTheme.typography.labelMedium,
                     color = when (job.status) {
                         DownloadStatus.DOWNLOADING -> MaterialTheme.colorScheme.primary
+                        DownloadStatus.FINALIZING -> MaterialTheme.colorScheme.secondary
                         DownloadStatus.COMPLETED -> MaterialTheme.colorScheme.tertiary
                         DownloadStatus.PAUSED -> MaterialTheme.colorScheme.outline
                         else -> MaterialTheme.colorScheme.error
@@ -541,9 +542,13 @@ fun DownloadCard(
             val timingSummary = if (endStr != null && job.completedAt != null) {
                 val tookStr = formatDownloadDuration(job.completedAt!! - job.createdAt)
                 "Start: $startStr • End: $endStr • Took: $tookStr"
-            } else if (job.status == DownloadStatus.DOWNLOADING) {
+            } else if (job.status == DownloadStatus.DOWNLOADING || job.status == DownloadStatus.FINALIZING) {
                 val elapsedStr = formatDownloadDuration(System.currentTimeMillis() - job.createdAt)
-                "Start: $startStr • Elapsed: $elapsedStr"
+                if (job.status == DownloadStatus.FINALIZING) {
+                    "Start: $startStr • Moving staged file to Downloads ($elapsedStr)"
+                } else {
+                    "Start: $startStr • Elapsed: $elapsedStr"
+                }
             } else {
                 "Start: $startStr • End: --"
             }
@@ -574,6 +579,10 @@ fun DownloadCard(
                     if (job.status == DownloadStatus.COMPLETED) {
                         Button(onClick = onOpenFile) {
                             Text("Open")
+                        }
+                    } else if (job.status == DownloadStatus.FINALIZING) {
+                        Button(onClick = {}, enabled = false) {
+                            Text("Saving...")
                         }
                     } else {
                         Button(onClick = onPauseResume) {

@@ -3,11 +3,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
 
+const NUM_POOL_SHARDS: usize = 8;
+
 pub struct BufferPool {
     buffer_size: usize,
     max_memory: usize,
     current_memory: AtomicUsize,
-    pool: Mutex<Vec<Vec<u8>>>,
+    shard_cursor: AtomicUsize,
+    shards: Vec<Mutex<Vec<Vec<u8>>>>,
     available_notify: Notify,
 }
 
@@ -19,11 +22,16 @@ pub struct PooledBuffer {
 
 impl BufferPool {
     pub fn new(buffer_size: usize, max_memory: usize) -> Arc<Self> {
+        let mut shards = Vec::with_capacity(NUM_POOL_SHARDS);
+        for _ in 0..NUM_POOL_SHARDS {
+            shards.push(Mutex::new(Vec::new()));
+        }
         Arc::new(Self {
             buffer_size,
             max_memory,
             current_memory: AtomicUsize::new(0),
-            pool: Mutex::new(Vec::new()),
+            shard_cursor: AtomicUsize::new(0),
+            shards,
             available_notify: Notify::new(),
         })
     }
@@ -33,9 +41,11 @@ impl BufferPool {
     }
 
     pub fn checkout(self: &Arc<Self>) -> Option<PooledBuffer> {
-        {
-            let mut pool = self.pool.lock();
-            if let Some(mut buf) = pool.pop() {
+        let start_shard = self.shard_cursor.fetch_add(1, Ordering::Relaxed) % NUM_POOL_SHARDS;
+        for offset in 0..NUM_POOL_SHARDS {
+            let idx = (start_shard + offset) % NUM_POOL_SHARDS;
+            let mut shard = self.shards[idx].lock();
+            if let Some(mut buf) = shard.pop() {
                 buf.clear();
                 return Some(PooledBuffer {
                     data: Some(buf),
@@ -69,14 +79,14 @@ impl BufferPool {
         })
     }
 
-    /// Zero-stall async buffer checkout: briefly yields at most 1ms if pool hits memory cap,
+    /// Zero-stall async buffer checkout: briefly yields at most 500µs if pool hits memory cap,
     /// falling back immediately to a pooled-size overflow buffer rather than stalling TCP streams.
     pub async fn checkout_async(self: &Arc<Self>) -> PooledBuffer {
         if let Some(buf) = self.checkout() {
             return buf;
         }
         let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(1),
+            std::time::Duration::from_micros(500),
             self.available_notify.notified(),
         )
         .await;
@@ -96,9 +106,10 @@ impl BufferPool {
     fn return_buffer(&self, mut buf: Vec<u8>) {
         if buf.capacity() == self.buffer_size {
             buf.clear();
+            let idx = self.shard_cursor.fetch_add(1, Ordering::Relaxed) % NUM_POOL_SHARDS;
             {
-                let mut pool = self.pool.lock();
-                pool.push(buf);
+                let mut shard = self.shards[idx].lock();
+                shard.push(buf);
             }
             self.available_notify.notify_one();
         }

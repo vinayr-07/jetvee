@@ -108,9 +108,13 @@ impl NativeDownloadEngine {
     pub fn new(concurrency_tier: u32, max_memory_mb: usize) -> Arc<Self> {
         Self::ensure_max_fd_limit();
         let (writer, handles) = DiskWriter::new(4096);
-        // 256 KiB coalescing buffers halve DiskWriter syscalls & pool lock traffic while
-        // still providing 1,024 pool buffers at 256 MiB across up to 512 sockets.
-        let buffer_size = 256 * 1024;
+        // 512 KiB coalescing buffers (256 KiB at >= 256 tiers) minimize DiskWriter pwrite
+        // syscalls and flash write amplification while leaving generous headroom at 256 MiB.
+        let buffer_size = if concurrency_tier <= 128 {
+            512 * 1024
+        } else {
+            256 * 1024
+        };
         let max_memory = max_memory_mb.max(32) * 1024 * 1024;
 
         Arc::new(Self {
@@ -447,7 +451,7 @@ impl NativeDownloadEngine {
                 let active_hedge_len = active_hedges.lock().len();
                 if active_hedge_len < 2 {
                     if let Some((chunk, pos, end, gen)) =
-                        task.range_manager.find_tail_hedge_candidate()
+                        task.range_manager.find_tail_hedge_candidate(now_ms)
                     {
                         let mut guard = active_hedges.lock();
                         if !guard.contains(&chunk.index) {
@@ -611,6 +615,9 @@ impl NativeDownloadEngine {
                         let is_fatal = retries >= 6;
                         task.range_manager
                             .requeue_chunk(&chunk, expected_gen, is_fatal);
+                        if !is_fatal {
+                            scheduler.notify_one();
+                        }
                         if is_fatal {
                             log::warn!(
                                 "Chunk {} exhausted retries on {}: {}",
@@ -633,8 +640,16 @@ impl NativeDownloadEngine {
                 if task.range_manager.is_finished() || !task.range_manager.has_pending_or_active() {
                     break;
                 }
+                let wait_ms = if task
+                    .range_manager
+                    .has_pending_or_stealable(scheduler.min_split_size(), now_ms)
+                {
+                    75
+                } else {
+                    400
+                };
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(75)) => {},
+                    _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {},
                     _ = scheduler.wait_for_work() => {},
                     _ = task.pause_notify.notified() => break,
                 }

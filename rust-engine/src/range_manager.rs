@@ -24,14 +24,25 @@ pub struct RangeChunk {
     pub current_speed_bps: AtomicU64,
     pub last_progress_ms: AtomicU64,
     pub retry_count: AtomicU32,
+    pub stall_count: AtomicU32,
     pub generation: AtomicU64,
     pub cancel_notify: Notify,
     /// Coordinates exact atomic advance of `written_bytes` against `end_offset` shrinks during tail-steal.
     pub range_guard: Mutex<()>,
+    shared_downloaded: Option<Arc<AtomicU64>>,
 }
 
 impl RangeChunk {
     pub fn new(index: u32, start_offset: u64, end_offset: u64) -> Arc<Self> {
+        Self::new_with_counter(index, start_offset, end_offset, None)
+    }
+
+    pub fn new_with_counter(
+        index: u32,
+        start_offset: u64,
+        end_offset: u64,
+        shared_downloaded: Option<Arc<AtomicU64>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             index,
             start_offset,
@@ -42,9 +53,11 @@ impl RangeChunk {
             current_speed_bps: AtomicU64::new(0),
             last_progress_ms: AtomicU64::new(0),
             retry_count: AtomicU32::new(0),
+            stall_count: AtomicU32::new(0),
             generation: AtomicU64::new(0),
             cancel_notify: Notify::new(),
             range_guard: Mutex::new(()),
+            shared_downloaded,
         })
     }
 
@@ -89,6 +102,10 @@ impl RangeChunk {
         if end == u64::MAX {
             self.written_bytes
                 .store(current_written + requested as u64, Ordering::Release);
+            self.stall_count.store(0, Ordering::Relaxed);
+            if let Some(ref total) = self.shared_downloaded {
+                total.fetch_add(requested as u64, Ordering::Relaxed);
+            }
             return (requested, false);
         }
 
@@ -100,8 +117,22 @@ impl RangeChunk {
         let accept = requested.min(remaining);
         self.written_bytes
             .store(current_written + accept as u64, Ordering::Release);
+        if accept > 0 {
+            self.stall_count.store(0, Ordering::Relaxed);
+            if let Some(ref total) = self.shared_downloaded {
+                total.fetch_add(accept as u64, Ordering::Relaxed);
+            }
+        }
         let reached_end = current_pos + accept as u64 > end;
         (accept, reached_end)
+    }
+
+    pub fn add_hedge_written(&self, additional_bytes: u64) {
+        if additional_bytes > 0 {
+            if let Some(ref total) = self.shared_downloaded {
+                total.fetch_add(additional_bytes, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -119,7 +150,7 @@ pub struct RangeManager {
     pub chunk_size: u64,
     pub chunks: RwLock<Vec<Arc<RangeChunk>>>,
     next_index: AtomicU32,
-    pub total_downloaded: AtomicU64,
+    pub total_downloaded: Arc<AtomicU64>,
     pub unknown_size_mode: AtomicBool,
 }
 
@@ -129,14 +160,15 @@ impl RangeManager {
     }
 
     pub fn new_with_workers(total_size: u64, nominal_chunk_size: u64, target_workers: u32) -> Self {
+        let total_downloaded = Arc::new(AtomicU64::new(0));
         if total_size == 0 {
-            let chunk = RangeChunk::new(0, 0, u64::MAX);
+            let chunk = RangeChunk::new_with_counter(0, 0, u64::MAX, Some(Arc::clone(&total_downloaded)));
             return Self {
                 total_size: AtomicU64::new(0),
                 chunk_size: nominal_chunk_size.max(512 * 1024),
                 chunks: RwLock::new(vec![chunk]),
                 next_index: AtomicU32::new(1),
-                total_downloaded: AtomicU64::new(0),
+                total_downloaded,
                 unknown_size_mode: AtomicBool::new(true),
             };
         }
@@ -165,7 +197,12 @@ impl RangeManager {
             } else {
                 (start + chunk_size - 1).min(total_size - 1)
             };
-            chunks.push(RangeChunk::new(i, start, end));
+            chunks.push(RangeChunk::new_with_counter(
+                i,
+                start,
+                end,
+                Some(Arc::clone(&total_downloaded)),
+            ));
             start = end + 1;
             if start >= total_size {
                 break;
@@ -178,7 +215,7 @@ impl RangeManager {
             chunk_size,
             chunks: RwLock::new(chunks),
             next_index: AtomicU32::new(created),
-            total_downloaded: AtomicU64::new(0),
+            total_downloaded,
             unknown_size_mode: AtomicBool::new(false),
         }
     }
@@ -207,7 +244,12 @@ impl RangeManager {
             } else {
                 (start + part_size - 1).min(total_size - 1)
             };
-            chunks_guard.push(RangeChunk::new(i, start, end));
+            chunks_guard.push(RangeChunk::new_with_counter(
+                i,
+                start,
+                end,
+                Some(Arc::clone(&self.total_downloaded)),
+            ));
             start = end + 1;
             if start >= total_size {
                 break;
@@ -227,11 +269,17 @@ impl RangeManager {
 
         let mut max_idx = 0u32;
         let mut total_done = 0u64;
+        let total_downloaded = Arc::new(AtomicU64::new(0));
         let mut chunks = Vec::with_capacity(saved.len());
 
         for s in saved {
             max_idx = max_idx.max(s.index + 1);
-            let chunk = RangeChunk::new(s.index, s.start_offset, s.end_offset);
+            let chunk = RangeChunk::new_with_counter(
+                s.index,
+                s.start_offset,
+                s.end_offset,
+                Some(Arc::clone(&total_downloaded)),
+            );
             let len = chunk.current_len();
             let valid_written = s.written_bytes.min(len);
             chunk.written_bytes.store(valid_written, Ordering::Release);
@@ -245,13 +293,14 @@ impl RangeManager {
             };
             chunks.push(chunk);
         }
+        total_downloaded.store(total_done, Ordering::Release);
 
         Self {
             total_size: AtomicU64::new(total_size),
             chunk_size: 2 * 1024 * 1024,
             chunks: RwLock::new(chunks),
             next_index: AtomicU32::new(max_idx),
-            total_downloaded: AtomicU64::new(total_done),
+            total_downloaded,
             unknown_size_mode: AtomicBool::new(total_size == 0),
         }
     }
@@ -277,7 +326,12 @@ impl RangeManager {
                 }
             }
         };
-        chunks.push(RangeChunk::new(0, 0, end));
+        chunks.push(RangeChunk::new_with_counter(
+            0,
+            0,
+            end,
+            Some(Arc::clone(&self.total_downloaded)),
+        ));
         self.next_index.store(1, Ordering::Release);
         self.total_downloaded.store(0, Ordering::Release);
     }
@@ -334,6 +388,12 @@ impl RangeManager {
             return None;
         }
 
+        // Fast read-only pre-check avoids exclusive `chunks.write()` contention when
+        // hundreds of idle workers wait on the final < 512 KiB tail chunk.
+        if !self.has_stealable_chunk_readonly(min_split_bytes, now_ms) {
+            return None;
+        }
+
         let mut chunks_vec = self.chunks.write();
         let mut best_idx: Option<(usize, u64)> = None;
 
@@ -342,9 +402,18 @@ impl RangeManager {
             if status == ChunkStatus::Assigned {
                 let remaining = chunk.remaining_bytes();
                 if remaining >= min_split_bytes * 2 {
-                    // Only skip stealing if a healthy worker is < 0.5s from finishing.
                     let speed = chunk.current_speed_bps.load(Ordering::Relaxed);
+                    let last_ms = chunk.last_progress_ms.load(Ordering::Relaxed);
+                    // Protect healthy active tail chunks (< 1 MiB remaining and < 1s left)
+                    // from destructive mid-stream socket teardowns.
                     if speed > 0 && remaining <= speed / 2 {
+                        continue;
+                    }
+                    if remaining <= 1024 * 1024
+                        && speed > 512 * 1024
+                        && now_ms.saturating_sub(last_ms) < 1000
+                        && remaining <= speed
+                    {
                         continue;
                     }
                     if best_idx
@@ -392,7 +461,12 @@ impl RangeManager {
             parent.end_offset.store(new_parent_end, Ordering::Release);
 
             let new_idx = self.next_index.fetch_add(1, Ordering::AcqRel);
-            let stolen = RangeChunk::new(new_idx, steal_start, old_end);
+            let stolen = RangeChunk::new_with_counter(
+                new_idx,
+                steal_start,
+                old_end,
+                Some(Arc::clone(&self.total_downloaded)),
+            );
             *stolen.status.write() = ChunkStatus::Assigned;
             stolen
                 .assigned_worker_id
@@ -404,6 +478,60 @@ impl RangeManager {
 
         chunks_vec.push(Arc::clone(&new_chunk));
         Some((new_chunk, 1))
+    }
+
+    fn has_stealable_chunk_readonly(&self, min_split_bytes: u64, now_ms: u64) -> bool {
+        let chunks = self.chunks.read();
+        for chunk in chunks.iter() {
+            if *chunk.status.read() == ChunkStatus::Assigned {
+                let remaining = chunk.remaining_bytes();
+                if remaining >= min_split_bytes * 2 {
+                    let speed = chunk.current_speed_bps.load(Ordering::Relaxed);
+                    let last_ms = chunk.last_progress_ms.load(Ordering::Relaxed);
+                    if speed > 0 && remaining <= speed / 2 {
+                        continue;
+                    }
+                    if remaining <= 1024 * 1024
+                        && speed > 512 * 1024
+                        && now_ms.saturating_sub(last_ms) < 1000
+                        && remaining <= speed
+                    {
+                        continue;
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn has_pending_or_stealable(&self, min_split_bytes: u64, now_ms: u64) -> bool {
+        let chunks = self.chunks.read();
+        for chunk in chunks.iter() {
+            let status = *chunk.status.read();
+            if status == ChunkStatus::Pending {
+                return true;
+            }
+            if status == ChunkStatus::Assigned && !self.unknown_size_mode.load(Ordering::Acquire) {
+                let remaining = chunk.remaining_bytes();
+                if remaining >= min_split_bytes * 2 {
+                    let speed = chunk.current_speed_bps.load(Ordering::Relaxed);
+                    let last_ms = chunk.last_progress_ms.load(Ordering::Relaxed);
+                    if speed > 0 && remaining <= speed / 2 {
+                        continue;
+                    }
+                    if remaining <= 1024 * 1024
+                        && speed > 512 * 1024
+                        && now_ms.saturating_sub(last_ms) < 1000
+                        && remaining <= speed
+                    {
+                        continue;
+                    }
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Legacy tuple API preserved for unit tests and inspection.
@@ -481,6 +609,7 @@ impl RangeManager {
 
     /// Cancels an active slow/stalled worker's generation and returns its chunk to `Pending`
     /// so another worker (or different IP) picks it up cleanly from its current offset.
+    /// Bounds consecutive 10s zero-progress stalls so dead ranges fail cleanly instead of hanging.
     pub fn cancel_and_requeue_slow_chunk(&self, chunk: &RangeChunk, now_ms: u64) -> bool {
         let mut status = chunk.status.write();
         if *status != ChunkStatus::Assigned {
@@ -491,6 +620,11 @@ impl RangeManager {
         chunk.assigned_worker_id.store(u32::MAX, Ordering::Release);
         chunk.current_speed_bps.store(0, Ordering::Release);
         chunk.last_progress_ms.store(now_ms, Ordering::Release);
+        let stalls = chunk.stall_count.fetch_add(1, Ordering::Relaxed) + 1;
+        if stalls >= 12 {
+            *status = ChunkStatus::Failed;
+            return false;
+        }
         *status = ChunkStatus::Pending;
         true
     }
@@ -517,8 +651,9 @@ impl RangeManager {
         victims
     }
 
-    /// Finds an active small tail chunk (no pending work left, remaining <= 1 MiB) suitable for speculative hedging.
-    pub fn find_tail_hedge_candidate(&self) -> Option<(Arc<RangeChunk>, u64, u64, u64)> {
+    /// Finds an active small tail chunk (no pending work left, remaining <= 1 MiB) that is
+    /// genuinely slow or idle (>= 1.5s without progress or < 256 KB/s) for speculative hedging.
+    pub fn find_tail_hedge_candidate(&self, now_ms: u64) -> Option<(Arc<RangeChunk>, u64, u64, u64)> {
         if self.unknown_size_mode.load(Ordering::Acquire) {
             return None;
         }
@@ -538,6 +673,13 @@ impl RangeManager {
         }
         for c in chunks.iter() {
             if *c.status.read() == ChunkStatus::Assigned {
+                let last_ms = c.last_progress_ms.load(Ordering::Relaxed);
+                let speed = c.current_speed_bps.load(Ordering::Relaxed);
+                let idle_for = now_ms.saturating_sub(last_ms);
+                // Do not interrupt healthy high-speed tail sockets; hedge only when slow or idle.
+                if idle_for < 1500 && speed >= 256 * 1024 {
+                    continue;
+                }
                 let _g = c.range_guard.lock();
                 let written = c.written_bytes.load(Ordering::Acquire);
                 let pos = c.start_offset.saturating_add(written);
@@ -571,11 +713,7 @@ impl RangeManager {
     }
 
     pub fn progress_bytes(&self) -> u64 {
-        let chunks = self.chunks.read();
-        chunks
-            .iter()
-            .map(|c| c.written_bytes.load(Ordering::Relaxed))
-            .sum()
+        self.total_downloaded.load(Ordering::Relaxed)
     }
 
     pub fn snapshot_chunks(&self) -> Vec<(u32, u64, u64, u64, u64, u64, u32, String)> {

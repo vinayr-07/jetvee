@@ -79,7 +79,7 @@ class DownloadDatabaseHelper(context: Context) :
                     DownloadStatus.valueOf(cursor.getString(cursor.getColumnIndexOrThrow("status")))
                 }.getOrDefault(DownloadStatus.PAUSED)
                 // Downloads that were active before process termination recover safely in PAUSED state
-                val normalizedStatus = if (rawStatus == DownloadStatus.DOWNLOADING) {
+                val normalizedStatus = if (rawStatus == DownloadStatus.DOWNLOADING || rawStatus == DownloadStatus.FINALIZING) {
                     DownloadStatus.PAUSED
                 } else {
                     rawStatus

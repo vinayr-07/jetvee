@@ -22,7 +22,7 @@ object EngineBridge {
         if (!isLoaded.get()) {
             System.loadLibrary("jetvee_engine")
             isLoaded.set(true)
-            nativeEngine = NativeEngineBridge(concurrencyTier = 32u, maxMemoryMb = 256u)
+            nativeEngine = NativeEngineBridge(concurrencyTier = 32u, maxMemoryMb = 384u)
         }
     }
 

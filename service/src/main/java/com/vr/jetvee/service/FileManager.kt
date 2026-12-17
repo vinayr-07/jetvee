@@ -76,9 +76,11 @@ class FileManager(private val context: Context) {
             val uri = insertMediaStoreEntry(fileName, resolvedMime)
             if (uri != null) {
                 try {
-                    context.contentResolver.openFileDescriptor(uri, "w")?.use { pfd ->
+                    val pfd = context.contentResolver.openFileDescriptor(uri, "w")
+                        ?: throw IllegalStateException("Unable to open MediaStore destination descriptor: $uri")
+                    pfd.use {
                         FileInputStream(stagedFile).channel.use { src ->
-                            FileOutputStream(pfd.fileDescriptor).channel.use { dst ->
+                            FileOutputStream(it.fileDescriptor).channel.use { dst ->
                                 transferChannel(src, dst)
                             }
                         }

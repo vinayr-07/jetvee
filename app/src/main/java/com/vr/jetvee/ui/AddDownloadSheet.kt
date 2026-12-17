@@ -9,7 +9,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.vr.jetvee.service.UrlMetadata
@@ -36,7 +36,7 @@ fun AddDownloadSheet(
     var hasProbed by remember { mutableStateOf(false) }
 
     val coroutineScope = rememberCoroutineScope()
-    val clipboardManager = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
 
     fun executeProbe(targetUrl: String) {
         val trimmed = targetUrl.trim()
@@ -120,10 +120,15 @@ fun AddDownloadSheet(
                     if (urlText.isBlank()) {
                         TextButton(
                             onClick = {
-                                val clip = clipboardManager.getText()?.text?.trim()
-                                if (!clip.isNullOrBlank()) {
-                                    urlText = clip
-                                    executeProbe(clip)
+                                coroutineScope.launch {
+                                    val clipData = clipboard.getClipEntry()?.clipData
+                                    val clip = if (clipData != null && clipData.itemCount > 0) {
+                                        clipData.getItemAt(0).text?.toString()?.trim()
+                                    } else null
+                                    if (!clip.isNullOrBlank()) {
+                                        urlText = clip
+                                        executeProbe(clip)
+                                    }
                                 }
                             }
                         ) {

@@ -413,11 +413,14 @@ impl HttpWorker {
         let mut buf_base_offset = current_offset;
         let mut last_speed_window = Instant::now();
         let mut bytes_in_window = 0u64;
-        // Register pause waiter and idle deadline once per response rather than per-frame
+        // Register pause & cancel waiters and idle deadline once per response rather than per-frame
         // to eliminate Notify mutex contention across high-concurrency worker pools.
         let pause_notified = signals.pause_notify.notified();
         tokio::pin!(pause_notified);
         pause_notified.as_mut().enable();
+        let cancel_notified = chunk.cancel_notify.notified();
+        tokio::pin!(cancel_notified);
+        cancel_notified.as_mut().enable();
         let idle_sleep = tokio::time::sleep(IDLE_FRAME_TIMEOUT);
         tokio::pin!(idle_sleep);
 
@@ -440,7 +443,7 @@ impl HttpWorker {
                     pooled_buf.take(),
                 )
                 .await?;
-                return Ok((ChunkOutcome::Replaced, is_h2));
+                return Ok((ChunkOutcome::Replaced, false));
             }
 
             let frame_opt = tokio::select! {
@@ -448,6 +451,10 @@ impl HttpWorker {
                 _ = &mut pause_notified => {
                     Self::flush_pending_buf(&self.disk_writer, signals.download_id, buf_base_offset, pooled_buf.take()).await?;
                     return Ok((ChunkOutcome::Paused, is_h2));
+                }
+                _ = &mut cancel_notified => {
+                    Self::flush_pending_buf(&self.disk_writer, signals.download_id, buf_base_offset, pooled_buf.take()).await?;
+                    return Ok((ChunkOutcome::Replaced, false));
                 }
                 res = body.frame() => res,
                 _ = &mut idle_sleep => {
@@ -529,16 +536,17 @@ impl HttpWorker {
                     }
                 }
 
-                // Update per-chunk speed & progress heartbeat
-                let now_ms = signals.start_instant.elapsed().as_millis() as u64;
-                chunk.last_progress_ms.store(now_ms, Ordering::Relaxed);
+                // Update per-chunk speed & progress heartbeat once per 250ms window to cut clock syscalls
                 bytes_in_window += accept_len as u64;
-                let win_elapsed = last_speed_window.elapsed().as_secs_f64();
+                let now = Instant::now();
+                let win_elapsed = now.duration_since(last_speed_window).as_secs_f64();
                 if win_elapsed >= 0.25 {
                     let inst_bps = ((bytes_in_window as f64) / win_elapsed) as u64;
                     chunk.current_speed_bps.store(inst_bps, Ordering::Relaxed);
+                    let now_ms = now.saturating_duration_since(signals.start_instant).as_millis() as u64;
+                    chunk.last_progress_ms.store(now_ms, Ordering::Relaxed);
                     bytes_in_window = 0;
-                    last_speed_window = Instant::now();
+                    last_speed_window = now;
                     idle_sleep
                         .as_mut()
                         .reset(tokio::time::Instant::now() + IDLE_FRAME_TIMEOUT);
@@ -829,6 +837,21 @@ impl HttpWorker {
                 DownloadEngineError::NetworkError(format!("TCP connect to {} failed: {}", addr, e))
             })?;
         let _ = stream.set_nodelay(true);
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            use std::os::unix::io::AsRawFd;
+            let fd = stream.as_raw_fd();
+            let enable: libc::c_int = 1;
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_QUICKACK,
+                    &enable as *const libc::c_int as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
         Ok(stream)
     }
 
@@ -975,6 +998,7 @@ impl HttpWorker {
                         chunk
                             .written_bytes
                             .store(current_written + remain as u64, Ordering::Release);
+                        chunk.add_hedge_written(remain as u64);
                         Some((current_pos, hedge_buf[skip..skip + remain].to_vec()))
                     } else {
                         None

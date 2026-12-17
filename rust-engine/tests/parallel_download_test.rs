@@ -784,3 +784,129 @@ async fn test_full_200_ok_single_stream_fallback_integrity() {
 
     server_handle.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_tail_completion_when_final_chunk_is_stalled_and_hedged() {
+    // 4 MiB payload across 8 chunks (512 KiB each). The very first request for the final
+    // 512 KiB tail chunk deliberately stalls (never sends body), while the speculative hedge
+    // request serves it immediately — verifying the final 0.5 MB finishes cleanly without hanging.
+    let total_size: usize = 4 * 1024 * 1024;
+    let test_data: Arc<Vec<u8>> = Arc::new(
+        (0..total_size)
+            .map(|i| ((i * 17 + 29) % 256) as u8)
+            .collect(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = listener.local_addr().unwrap();
+    let server_data = Arc::clone(&test_data);
+    let tail_attempts = Arc::new(AtomicUsize::new(0));
+    let tail_start_offset = total_size - 512 * 1024;
+
+    let server_handle = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = match listener.accept().await {
+                Ok(conn) => conn,
+                Err(_) => break,
+            };
+            let data = Arc::clone(&server_data);
+            let tail_ctr = Arc::clone(&tail_attempts);
+
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    let n = match socket.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => break,
+                    };
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let mut range_header = None;
+                    for line in req_str.lines() {
+                        if line.to_lowercase().starts_with("range: bytes=") {
+                            range_header = Some(line.trim()["range: bytes=".len()..].to_string());
+                        }
+                    }
+                    if let Some(range_val) = range_header {
+                        let parts: Vec<&str> = range_val.split('-').collect();
+                        if parts.len() == 2 {
+                            let start: usize = parts[0].parse().unwrap_or(0);
+                            let end: usize = parts[1].parse().unwrap_or(data.len() - 1);
+                            let slice_len = (end - start + 1).min(data.len() - start);
+                            let slice = &data[start..start + slice_len];
+
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\n\
+                                 Content-Range: bytes {}-{}/{}\r\n\
+                                 Content-Length: {}\r\n\
+                                 Connection: keep-alive\r\n\r\n",
+                                start,
+                                start + slice_len - 1,
+                                data.len(),
+                                slice_len
+                            );
+                            if socket.write_all(header.as_bytes()).await.is_err() {
+                                break;
+                            }
+
+                            // First attempt for the final 512 KiB tail stalls for 5s so hedge rescues it!
+                            if start == tail_start_offset
+                                && tail_ctr.fetch_add(1, Ordering::SeqCst) == 0
+                            {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                break;
+                            }
+
+                            if socket.write_all(slice).await.is_err() {
+                                break;
+                            }
+                            let _ = socket.flush().await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let engine = NativeDownloadEngine::new(8, 32);
+    let temp_file = NamedTempFile::new().unwrap();
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .open(temp_file.path())
+        .unwrap();
+
+    let download_id = "test-tail-hedge-rescue".to_string();
+    let url = format!("http://{}/tail_stall.bin", local_addr);
+
+    engine
+        .add_download(download_id.clone(), url, file, total_size as u64, vec![])
+        .await
+        .unwrap();
+    engine.start_download(&download_id).unwrap();
+
+    let t0 = std::time::Instant::now();
+    let mut completed = false;
+    while t0.elapsed() < Duration::from_secs(8) {
+        if let Some(snap) = engine.get_download_snapshot(&download_id) {
+            if snap.status == "Completed" {
+                completed = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert!(
+        completed,
+        "Download got stuck on final 512 KiB tail instead of completing via hedge"
+    );
+
+    let mut downloaded = Vec::with_capacity(total_size);
+    File::open(temp_file.path())
+        .unwrap()
+        .read_to_end(&mut downloaded)
+        .unwrap();
+    assert_eq!(downloaded, *test_data, "Tail hedge data mismatch!");
+
+    server_handle.abort();
+}

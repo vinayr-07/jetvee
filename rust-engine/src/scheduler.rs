@@ -35,8 +35,16 @@ impl Scheduler {
         None
     }
 
+    pub fn min_split_size(&self) -> u64 {
+        self.min_split_size
+    }
+
     pub fn notify_wake(&self) {
         self.wake_notify.notify_waiters();
+    }
+
+    pub fn notify_one(&self) {
+        self.wake_notify.notify_one();
     }
 
     pub async fn wait_for_work(&self) {
@@ -44,9 +52,9 @@ impl Scheduler {
     }
 }
 
-/// Fast-Ramp AIMD Concurrency Controller.
-/// Smoothly paces ramp-up all the way to the user's requested `user_cap` (eliminating SYN bursts
-/// without prematurely freezing at 16 connections), scaling back ONLY on real HTTP 429/503 throttling.
+/// Throughput-Aware Fast-Ramp AIMD Concurrency Controller.
+/// Ramps rapidly in initial waves, then locks at the throughput plateau to prevent
+/// Wi-Fi/radio bufferbloat and synchronized TCP packet-loss waves, scaling back on HTTP 429/503.
 #[derive(Debug)]
 pub struct AdaptiveConcurrencyController {
     current_target: u32,
@@ -54,6 +62,12 @@ pub struct AdaptiveConcurrencyController {
     last_throttle_hits: u64,
     cooldown_ticks: u32,
     prefer_http2: bool,
+    ticks_elapsed: u32,
+    window_ticks: u32,
+    window_base_speed: u64,
+    baseline_rtt_ms: f64,
+    plateau_locked: bool,
+    last_user_cap: u32,
 }
 
 impl AdaptiveConcurrencyController {
@@ -66,6 +80,12 @@ impl AdaptiveConcurrencyController {
             last_throttle_hits: 0,
             cooldown_ticks: 0,
             prefer_http2: false,
+            ticks_elapsed: 0,
+            window_ticks: 0,
+            window_base_speed: 0,
+            baseline_rtt_ms: 0.0,
+            plateau_locked: false,
+            last_user_cap: initial_user_cap.max(1),
         }
     }
 
@@ -77,16 +97,31 @@ impl AdaptiveConcurrencyController {
         self.prefer_http2
     }
 
-    /// Evaluates ramp progression and HTTP 429/503 server throttling without cutting workers on transient variance.
+    /// Evaluates ramp progression, throughput plateau locking, RTT inflation, and HTTP 429/503 throttling.
     pub fn on_tick(
         &mut self,
-        _now_speed_bps: u64,
+        now_speed_bps: u64,
         _active_workers: u32,
-        _observed_rtt_ms: f64,
+        observed_rtt_ms: f64,
         throttle_hits: u64,
         user_cap: u32,
     ) -> (u32, bool) {
         let user_cap = user_cap.max(1);
+        if user_cap != self.last_user_cap {
+            self.last_user_cap = user_cap;
+            self.plateau_locked = false;
+            self.window_ticks = 0;
+        }
+        self.ticks_elapsed = self.ticks_elapsed.saturating_add(1);
+
+        if observed_rtt_ms > 0.0 {
+            if self.baseline_rtt_ms <= 0.0 {
+                self.baseline_rtt_ms = observed_rtt_ms;
+            } else {
+                self.baseline_rtt_ms = self.baseline_rtt_ms.min(observed_rtt_ms);
+            }
+        }
+
         let new_throttles = throttle_hits.saturating_sub(self.last_throttle_hits);
         self.last_throttle_hits = throttle_hits;
 
@@ -96,7 +131,9 @@ impl AdaptiveConcurrencyController {
             self.current_target = self.current_target.min(user_cap);
             self.throttle_cap = self.current_target.max(4);
             self.cooldown_ticks = 15; // Wait ~3s before attempting additive recovery
-            if throttle_hits >= 4 {
+            self.plateau_locked = false;
+            self.window_ticks = 0;
+            if throttle_hits >= 2 {
                 self.prefer_http2 = true;
             }
             return (self.current_target, self.prefer_http2);
@@ -104,6 +141,42 @@ impl AdaptiveConcurrencyController {
 
         if self.cooldown_ticks > 0 {
             self.cooldown_ticks -= 1;
+            self.current_target = self.current_target.min(user_cap);
+            return (self.current_target, self.prefer_http2);
+        }
+
+        // After the initial fast-ramp window, lock concurrency if throughput has plateaued
+        // or RTT inflated > 2.5x baseline (bufferbloat), avoiding 5G/Wi-Fi congestion collapse.
+        if self.ticks_elapsed > 4 && self.current_target >= 32 && !self.plateau_locked {
+            if self.window_ticks == 0 {
+                self.window_base_speed = now_speed_bps;
+            }
+            self.window_ticks += 1;
+            let rtt_bloated = self.baseline_rtt_ms > 0.0
+                && observed_rtt_ms > self.baseline_rtt_ms * 2.5
+                && observed_rtt_ms > 60.0;
+            if rtt_bloated {
+                if self.current_target >= 128 {
+                    self.current_target =
+                        ((self.current_target as f64) * 0.75).round().max(32.0) as u32;
+                }
+                self.plateau_locked = true;
+            } else {
+                let eval_ticks = if now_speed_bps >= 20_000_000 { 4 } else { 8 };
+                if self.window_ticks >= eval_ticks {
+                    if self.window_base_speed > 0
+                        && now_speed_bps <= (self.window_base_speed * 103) / 100
+                    {
+                        self.plateau_locked = true;
+                    } else {
+                        self.window_base_speed = now_speed_bps;
+                        self.window_ticks = 0;
+                    }
+                }
+            }
+        }
+
+        if self.plateau_locked {
             self.current_target = self.current_target.min(user_cap);
             return (self.current_target, self.prefer_http2);
         }

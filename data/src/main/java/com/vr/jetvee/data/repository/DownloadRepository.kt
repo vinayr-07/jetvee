@@ -10,7 +10,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.ConcurrentHashMap
 
-class DownloadRepository(context: Context? = null) {
+class DownloadRepository(
+    context: Context? = null,
+    loadImmediately: Boolean = true
+) {
     private val db: DownloadDatabaseHelper? = context?.let { DownloadDatabaseHelper(it) }
     private val jobsMap = ConcurrentHashMap<String, DownloadJob>()
 
@@ -18,10 +21,17 @@ class DownloadRepository(context: Context? = null) {
     val downloads: StateFlow<List<DownloadJob>> = _downloads.asStateFlow()
 
     init {
-        db?.loadAllDownloads()?.forEach { job ->
-            jobsMap[job.id] = job
+        if (loadImmediately) {
+            loadPersistedDownloads()
         }
-        if (jobsMap.isNotEmpty()) {
+    }
+
+    fun loadPersistedDownloads() {
+        val loaded = db?.loadAllDownloads().orEmpty()
+        if (loaded.isNotEmpty()) {
+            for (job in loaded) {
+                jobsMap.putIfAbsent(job.id, job)
+            }
             _downloads.value = jobsMap.values.toList().sortedByDescending { it.createdAt }
         }
     }

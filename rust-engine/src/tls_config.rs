@@ -21,7 +21,7 @@ impl TlsManager {
         let root_arc = Arc::new(root_store);
 
         // Shared in-memory TLS 1.2 / 1.3 session store across ALL workers & protocols
-        let resumption = Resumption::in_memory_sessions(512);
+        let resumption = Resumption::in_memory_sessions(1024);
 
         let default_http1_config = Arc::new(Self::make_standard_config(
             Arc::clone(&root_arc),

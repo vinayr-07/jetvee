@@ -26,6 +26,7 @@ data class DownloadJob(
 enum class DownloadStatus {
     QUEUED,
     DOWNLOADING,
+    FINALIZING,
     PAUSED,
     COMPLETED,
     FAILED,

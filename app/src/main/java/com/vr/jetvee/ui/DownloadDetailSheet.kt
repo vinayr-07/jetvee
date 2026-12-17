@@ -64,13 +64,15 @@ fun DownloadDetailSheet(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "${job.status.name} • ${job.protocol}" +
+                        text = (if (job.status == DownloadStatus.FINALIZING) "SAVING TO STORAGE" else job.status.name) +
+                                " • ${job.protocol}" +
                                 if (job.status == DownloadStatus.DOWNLOADING) {
                                     " • ${job.activeWorkers} active (${job.optimalWorkers} AIMD)"
                                 } else "",
                         style = MaterialTheme.typography.labelMedium,
                         color = when (job.status) {
                             DownloadStatus.DOWNLOADING -> MaterialTheme.colorScheme.primary
+                            DownloadStatus.FINALIZING -> MaterialTheme.colorScheme.secondary
                             DownloadStatus.COMPLETED -> MaterialTheme.colorScheme.tertiary
                             DownloadStatus.PAUSED -> MaterialTheme.colorScheme.outline
                             else -> MaterialTheme.colorScheme.error
@@ -119,6 +121,8 @@ fun DownloadDetailSheet(
                             val mins = job.etaSeconds / 60
                             val secs = job.etaSeconds % 60
                             if (mins > 0) "${mins}m ${secs}s" else "${secs}s"
+                        } else if (job.status == DownloadStatus.FINALIZING) {
+                            "Saving..."
                         } else if (job.status == DownloadStatus.COMPLETED) {
                             "Completed"
                         } else {
@@ -143,10 +147,14 @@ fun DownloadDetailSheet(
             ) {
                 val startText = formatDownloadTimestamp(job.createdAt)
                 val endText = job.completedAt?.let { formatDownloadTimestamp(it) }
-                    ?: if (job.status == DownloadStatus.DOWNLOADING) "Active" else "--"
+                    ?: when (job.status) {
+                        DownloadStatus.DOWNLOADING -> "Active"
+                        DownloadStatus.FINALIZING -> "Saving"
+                        else -> "--"
+                    }
                 val durationText = when {
                     job.completedAt != null -> formatDownloadDuration(job.completedAt!! - job.createdAt)
-                    job.status == DownloadStatus.DOWNLOADING ->
+                    job.status == DownloadStatus.DOWNLOADING || job.status == DownloadStatus.FINALIZING ->
                         formatDownloadDuration(System.currentTimeMillis() - job.createdAt)
                     else -> "--"
                 }

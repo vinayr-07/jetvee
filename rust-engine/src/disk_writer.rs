@@ -121,8 +121,9 @@ impl DiskWriter {
         for b in download_id.as_bytes() {
             h = h.wrapping_mul(33).wrapping_add(*b as usize);
         }
-        // Stripe by 4 MiB blocks across the 4 dedicated blocking I/O threads
-        let stripe = (offset >> 22) as usize;
+        // Stripe by 16 MiB sequential regions across the 4 dedicated blocking I/O threads
+        // to minimize random flash write amplification on Android UFS/F2FS storage.
+        let stripe = (offset >> 24) as usize;
         (h ^ stripe) % NUM_SHARDS
     }
 
@@ -286,17 +287,19 @@ impl DiskWriter {
             }
 
             if let Some((ref file, ref err_slot)) = cached_entry {
-                let slices: Vec<IoSlice<'_>> = writes[i..j]
-                    .iter()
-                    .map(|w| IoSlice::new(w.2.as_slice()))
-                    .collect();
                 let batch_len = (end_offset - base_offset) as usize;
-
-                if j - i > 1 {
+                let write_res = if j - i == 1 {
+                    Self::write_at_pos(file, base_offset, writes[i].2.as_slice())
+                } else {
                     vectored_batches.fetch_add((j - i - 1) as u64, Ordering::Relaxed);
-                }
+                    let slices: Vec<IoSlice<'_>> = writes[i..j]
+                        .iter()
+                        .map(|w| IoSlice::new(w.2.as_slice()))
+                        .collect();
+                    Self::write_vectored_at(file, base_offset, &slices)
+                };
 
-                match Self::write_vectored_at(file, base_offset, &slices) {
+                match write_res {
                     Ok(()) => {
                         total_written.fetch_add(batch_len as u64, Ordering::Relaxed);
                     }
